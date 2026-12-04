@@ -37,6 +37,7 @@ class Params:
     dep_life: int         # العمر الإنتاجي للإهلاك (قسط ثابت)
     nwc_pct: float        # رأس المال العامل كنسبة من الإيراد
     terminal_g: float     # نمو القيمة النهائية (Gordon)
+    grace: int = 1        # فترة سماح (فوائد فقط) قبل بدء سداد أصل الدين
 
 
 def irr(cashflows: List[float], lo: float = -0.95, hi: float = 10.0) -> Optional[float]:
@@ -96,7 +97,7 @@ def run_model(p: Params) -> Dict:
         ebit[t] = ebitda[t] - dep[t]
 
         d_open[t] = d_close[t - 1]
-        repay[t] = min(d_open[t], debt0 / p.tenor) if t <= p.tenor else 0.0
+        repay[t] = min(d_open[t], debt0 / p.tenor) if p.grace < t <= p.grace + p.tenor else 0.0
         d_close[t] = d_open[t] - repay[t]
         interest[t] = d_open[t] * p.interest
 
@@ -114,13 +115,15 @@ def run_model(p: Params) -> Dict:
         dscr[t] = (cfads[t] / ds[t]) if ds[t] != 0 else None
         eq[t] = cfads[t] - interest[t] - repay[t]
 
-    tv[n] = fcf[n] * (1 + p.terminal_g) / (p.wacc - p.terminal_g) if p.wacc > p.terminal_g else 0.0
+    # القيمة النهائية لا تكون سالبة: المالك يوقف مشروعاً يخسر بدل تشغيله إلى ما لا نهاية
+    tv[n] = max(0.0, fcf[n] * (1 + p.terminal_g) / (p.wacc - p.terminal_g)) if p.wacc > p.terminal_g else 0.0
     for t in range(n + 1):
         fcf_tv[t] = fcf[t] + tv[t]
 
     df = [1.0 / (1 + p.wacc) ** t for t in range(n + 1)]
     npv_explicit = sum(fcf[t] * df[t] for t in range(n + 1))
-    npv_tv = npv_explicit + sum(tv[t] * df[t] for t in range(n + 1))
+    pv_tv_total = sum(tv[t] * df[t] for t in range(n + 1))
+    npv_tv = npv_explicit + pv_tv_total
 
     # فترة الاسترداد (على التدفق بدون قيمة نهائية) مع استيفاء خطي داخل السنة
     cum = [fcf[0]]
@@ -147,6 +150,9 @@ def run_model(p: Params) -> Dict:
         "metrics": {
             "npv_explicit": npv_explicit,
             "npv_tv": npv_tv,
+            # حصة القيمة النهائية من NPV (حتى 100%)، و tv_dependent = الموجب كله من القيمة النهائية
+            "tv_share": min(1.0, pv_tv_total / npv_tv) if npv_tv > 0 else None,
+            "tv_dependent": npv_explicit < 0 < npv_tv,
             "irr_explicit": irr(fcf),
             "irr_tv": irr(fcf_tv),
             "irr_equity": irr(eq),

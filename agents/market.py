@@ -4,6 +4,7 @@ agents/market.py — وكيل أبحاث السوق لمشروع جديد (مس�
 يعتمد على Tavily API للبحث الحي و LLM Gateway لصياغة التقرير التسويقي المنظم.
 """
 import logging
+import os
 from typing import Any, Dict, List, Optional
 
 import config
@@ -20,11 +21,11 @@ except ImportError:
     TavilyClient = None
 
 
-SYSTEM_PROMPT = """أنت مستشار وخبير أبحاث سوق استثماري في منصة Castlix Advisory.
-مهمتك تحليل مخرجات البحث الحي حول مشروع معين وصياغة ملخص تنفيذي تسويقي دقيق ومباشر للمستثمر.
+SYSTEM_PROMPT = """أنت محلل بيانات سوق في منصة Castlix.
+مهمتك ترتيب مخرجات البحث الحي حول مشروع معين في ملخص بيانات دقيق ومباشر، دون توصيات استثمارية ودون وصفه بدراسة جدوى.
 
-قواعد الصياغة (الملخص يُعرض في رسالة تيليجرام، والتحليل المفصّل يأتي في تقرير الدراسة الكامل):
-1. لغة استشارية رصينة، وبحد أقصى 450 كلمة.
+قواعد الصياغة (الملخص يدخل في ملف بيانات المشروع):
+1. لغة مهنية رصينة، وبحد أقصى 450 كلمة.
 2. أربعة محاور بعناوين قصيرة في سطر مستقل: حجم السوق والطلب، المشهد التنافسي، الأسعار، الاستنتاجات وما يتطلب تحققاً ميدانياً.
 3. نص عادي ونقاط تبدأ بـ "•" فقط: بلا جداول، وبلا رموز Markdown مثل # أو ** أو ---.
 4. لا تختلق أرقاماً. كل رقم تذكره يجب أن يأتي من المقتطفات المرقمة، واكتب بعده رقم المصدر بين قوسين مثل [3].
@@ -89,9 +90,13 @@ class MarketResearchAgent:
                 tracker.add_tavily(credits=credits_spent, calls=1)
 
             results = []
+            min_score = float(os.getenv("MARKET_MIN_SCORE", "0.3"))
             for r in res.get("results", []):
                 content = (r.get("content") or "").strip()
                 url = (r.get("url") or "").strip()
+                score = r.get("score")
+                if isinstance(score, (int, float)) and score < min_score:
+                    continue  # نتيجة ضعيفة الصلة بالاستعلام (مثل تقارير سلع أخرى)
                 if content and url:
                     results.append({"url": url, "title": fix_mojibake((r.get("title") or url).strip()), "content": content[:1500]})
             return {"results": results}

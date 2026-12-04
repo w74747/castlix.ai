@@ -18,7 +18,7 @@ def test_resolve_country():
 
 def test_macro_overrides_with_world_bank(monkeypatch):
     vals = {"FP.CPI.TOTL.ZG": (1.2, "2025"), "FR.INR.LEND": (6.0, "2025")}
-    monkeypatch.setattr(country_data, "_wb_value", lambda iso3, ind: vals.get(ind))
+    monkeypatch.setattr(country_data, "_wb_value", lambda iso3, ind, years=1: vals.get(ind))
     ov, notes = country_data.macro_overrides("صحار")
     assert abs(ov["inflation"]["base"] - 0.012) < 1e-9 and ov["inflation"]["confidence"] == "High"
     assert abs(ov["interest"]["base"] - 0.06) < 1e-9 and "worldbank" in ov["interest"]["source"]

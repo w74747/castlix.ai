@@ -35,7 +35,7 @@ SPEC: Dict[str, Dict[str, Any]] = {
     "capex":        {"lo": 1e3,  "hi": 1e11, "direction": -1, "label": "النفقات الرأسمالية (دولار)"},
 }
 
-SYSTEM_PROMPT = """أنت محلل مالي أول في بيت خبرة استشاري، تعدّ فرضيات نموذج دراسة جدوى.
+SYSTEM_PROMPT = """أنت محلل مالي أول تعدّ فرضيات جدول البيانات المالية لمشروع.
 ستصلك مقتطفات بحث مرقمة [n] مع روابطها. مهمتك استخراج الفرضيات التشغيلية للمشروع بالدولار الأمريكي.
 
 قواعد صارمة:
@@ -45,7 +45,9 @@ SYSTEM_PROMPT = """أنت محلل مالي أول في بيت خبرة استش
 4. حوّل كل العملات إلى دولار أمريكي واذكر سعر التحويل في rationale.
 5. عرّف "الوحدة" بوضوح في unit (مثل: طن، وجبة، اشتراك شهري، غرفة/ليلة) واجعل السعر والتكلفة والطاقة بنفس الوحدة.
 6. اجعل الطاقة الإنتاجية متسقة مع حجم رأس المال المعطى.
-7. أجب بـ JSON فقط بهذا الشكل دون أي نص آخر:
+7. أرقام العميل (إن وُجدت) لها الأولوية على البحث: استخدمها كما هي بعد تحويل الوحدة إن لزم، واجعل source_ref = "client".
+8. رأس المال العامل: إذا كانت المادة الخام موسمية (محصول زراعي يُشترى وقت الحصاد ويُخزَّن)، فاجعل nwc_pct يغطي مخزون الخام لأشهر التخزين (تكلفة الخام لتلك الأشهر ÷ الإيراد السنوي) مضافاً إليه الذمم المدينة، واشرح الحساب في rationale.
+9. أجب بـ JSON فقط بهذا الشكل دون أي نص آخر:
 {
   "unit": "اسم الوحدة",
   "assumptions": {
@@ -74,6 +76,7 @@ def validate_assumptions(
     data: Dict[str, Any],
     findings: List[Dict[str, Any]],
     capex_usd: Optional[float],
+    client_figures: str = "",
 ) -> Tuple[Dict[str, Dict[str, Any]], List[str], str]:
     """
     يتحقق من مخرجات النموذج اللغوي ويحوّلها إلى overrides. دالة نقية قابلة للاختبار.
@@ -108,7 +111,10 @@ def validate_assumptions(
         ref = item.get("source_ref")
         rationale = str(item.get("rationale") or "").strip()[:300]
         src_idx = int(ref) if isinstance(ref, (int, float)) or (isinstance(ref, str) and ref.isdigit()) else None
-        if src_idx is not None and 1 <= src_idx <= len(findings):
+        if client_figures and str(ref).strip().lower() == "client":
+            confidence = "High"
+            source = f"مدخل العميل: {client_figures[:200]}" + (f" | {rationale}" if rationale else "")
+        elif src_idx is not None and 1 <= src_idx <= len(findings):
             f = findings[src_idx - 1]
             confidence = "High" if f.get("official") else "Medium"
             source = f"[{src_idx}] {f.get('title', '')[:80]} — {f['url']}"
@@ -151,6 +157,7 @@ class AssumptionExtractor:
         capex_usd: Optional[float],
         findings: List[Dict[str, Any]],
         tracker=None,
+        client_figures: str = "",
     ) -> Tuple[Dict[str, Dict[str, Any]], List[str], str]:
         snippets = "\n\n".join(
             f"[{i}] {'(رسمي) ' if f.get('official') else ''}{f.get('title', '')} — {f.get('url', '')}\n{f.get('content', '')[:1200]}"
@@ -158,7 +165,8 @@ class AssumptionExtractor:
         ) or "لا توجد مقتطفات بحث."
         cap_txt = f"{capex_usd:,.0f} دولار (أدخله العميل)" if capex_usd else "غير محدد: قدّره ضمن capex"
         prompt = (
-            f"المشروع: {project_idea}\nالموقع: {location}\nرأس المال: {cap_txt}\n\n"
+            f"المشروع: {project_idea}\nالموقع: {location}\nرأس المال: {cap_txt}\n"
+            f"أرقام قدّمها العميل: {client_figures or 'لا يوجد'}\n\n"
             f"مقتطفات البحث:\n{snippets}"
         )
         try:
@@ -168,7 +176,7 @@ class AssumptionExtractor:
         except Exception as exc:  # noqa: BLE001
             logger.error("فشل استخراج الفرضيات: %s", exc)
             return {}, [f"تعذّر استخراج الفرضيات التشغيلية من البحث ({type(exc).__name__})."], "وحدة"
-        return validate_assumptions(data, findings, capex_usd)
+        return validate_assumptions(data, findings, capex_usd, client_figures)
 
 
 def build_overrides(
@@ -178,12 +186,14 @@ def build_overrides(
     findings: List[Dict[str, Any]],
     tracker=None,
     extractor: Optional[AssumptionExtractor] = None,
+    client_figures: str = "",
 ) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
     """يجمع فرضيات الدولة الرسمية وفرضيات المشروع المستخرجة من البحث في overrides واحد."""
     overrides, notes = macro_overrides(location)
-    if findings:
+    if findings or client_figures:
         ext = extractor or AssumptionExtractor()
-        project_ov, warns, _unit = ext.extract(project_idea, location, capex_usd, findings, tracker)
+        project_ov, warns, _unit = ext.extract(project_idea, location, capex_usd, findings, tracker,
+                                               client_figures=client_figures)
         overrides.update(project_ov)
         notes += warns
     else:

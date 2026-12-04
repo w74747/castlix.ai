@@ -1,5 +1,5 @@
 """
-study_team.py — فريق الوكلاء الذي يكتب دراسة الجدوى الكاملة.
+study_team.py — فريق الوكلاء الذي يجمع بيانات المشروع ويرتبها في أقسام.
 
 التسلسل:
   1. وكيل التخطيط (Planner): يحدد نوع القطاع والأسئلة الجوهرية لكل قسم واستعلامات بحث إضافية.
@@ -30,16 +30,17 @@ COMMON_RULES = """قواعد إلزامية:
 - كل رقم أو حقيقة من البحث تتبعها إحالة لرقم المقتطف بين قوسين مربعين مثل [4]. لا تُحِل إلى رقم غير موجود.
 - لا تخترع أرقاماً أو أسماء شركات أو جهات أو قوانين. ما لا تجده في المقتطفات اكتبه: "يتطلب تحققاً ميدانياً".
 - الأرقام المالية (NPV، IRR، الإيرادات...) تُؤخذ حصراً من كتلة "مؤشرات النموذج المالي" دون تعديل.
+- هذا ملف جمع وترتيب بيانات مبدئية، لا دراسة جدوى: لا تستخدم عبارات «دراسة جدوى» أو «مجدٍ» أو «نوصي بالاستثمار»، ولا تقدّم توصية استثمارية. اعرض البيانات وما تشير إليه وما يحتاج تحققاً.
 - التنسيق: فقرات قصيرة، و"### " للعناوين الفرعية، و"- " للنقاط. بلا جداول Markdown وبلا رموز تعبيرية."""
 
 SECTIONS: Dict[str, Dict[str, str]] = {
     "market": {
-        "title": "دراسة السوق والمنافسة",
+        "title": "بيانات السوق والمنافسة",
         "brief": "حجم السوق والطلب واتجاهاته، الشرائح المستهدفة، المنافسون الرئيسيون وموقعهم، "
                  "الأسعار السائدة، الحصة السوقية الممكنة بمنطق واضح، واستراتيجية الدخول والتسويق.",
     },
     "technical": {
-        "title": "الدراسة الفنية والتشغيلية",
+        "title": "البيانات الفنية والتشغيلية",
         "brief": "وصف المنتج/الخدمة، العملية التشغيلية أو الإنتاجية، الطاقة والمعدات والتقنية، "
                  "الموقع ومتطلباته، سلسلة الإمداد والمواد الخام، والجدول الزمني للتنفيذ.",
     },
@@ -54,36 +55,38 @@ SECTIONS: Dict[str, Dict[str, str]] = {
                  "ومستويات الرواتب إن وُجدت في المقتطفات.",
     },
     "financial": {
-        "title": "الدراسة المالية",
+        "title": "البيانات والتقديرات المالية",
         "brief": "قراءة تحليلية لمؤشرات النموذج المالي: الربحية، العائد مقارنة بمعدل الخصم، الاسترداد، "
                  "قدرة خدمة الدين، أهم محركات القيمة من تحليل الحساسية، وجودة توثيق الفرضيات. لا تضف أرقاماً جديدة.",
     },
 }
 
-PLANNER_PROMPT = """أنت قائد فريق دراسات الجدوى في بيت خبرة استشاري. خطط للدراسة قبل الكتابة.
+PLANNER_PROMPT = """أنت قائد فريق جمع وترتيب بيانات المشاريع. خطط لجمع البيانات قبل الكتابة.
 أجب بـ JSON فقط:
 {
-  "project_title": "اسم مختصر للمشروع من 3 إلى 8 كلمات يصلح عنواناً لغلاف الدراسة",
+  "project_title": "اسم مختصر للمشروع من 3 إلى 8 كلمات يصلح عنواناً لغلاف ملف البيانات",
   "sector": "تصنيف القطاع بكلمات قليلة",
   "business_model": "جملة واحدة",
   "key_questions": {"market": ["..."], "technical": ["..."], "legal": ["..."], "hr": ["..."]},
+  "hs_codes": ["حتى 3 رموز HS من 6 أرقام للمنتج الرئيسي ومادته الخام إن كان سلعة مادية، مثل 151550 لزيت السمسم و120740 لبذوره؛ قائمة فارغة للخدمات"],
   "search_queries": ["حتى 6 استعلامات بحث دقيقة بالعربية أو الإنجليزية تسد فجوات البيانات"]
 }"""
 
-RISK_PROMPT = """أنت مستشار إدارة مخاطر. حدد أهم 6 إلى 8 مخاطر للمشروع من واقع المقتطفات ومؤشرات النموذج.
+RISK_PROMPT = """أنت محلل مخاطر. حدد أهم 6 إلى 8 مخاطر للمشروع من واقع المقتطفات ومؤشرات النموذج.
 أجب بـ JSON فقط: {"risks": [{"risk": "...", "category": "سوقية|تشغيلية|مالية|تنظيمية|أخرى",
 "likelihood": "منخفض|متوسط|مرتفع", "impact": "منخفض|متوسط|مرتفع", "mitigation": "...", "refs": [1, 3]}]}
 refs أرقام المقتطفات الداعمة إن وجدت."""
 
-AUDITOR_PROMPT = """أنت مدقق جودة مستقل في بيت خبرة. راجع أقسام دراسة الجدوى بعين ناقدة.
+AUDITOR_PROMPT = """أنت مدقق جودة مستقل. راجع أقسام ملف بيانات المشروع بعين ناقدة.
 ابحث عن: أرقام بلا إحالة أو بإحالة لا تدعمها، تناقض بين الأقسام، تناقض مع مؤشرات النموذج المالي،
-ادعاءات مبالغ فيها، وأسئلة جوهرية لم يُجب عنها.
+ادعاءات مبالغ فيها، أي وصف للملف بأنه دراسة جدوى أو أي توصية استثمارية، وأسئلة جوهرية لم يُجب عنها.
 أجب بـ JSON فقط: {"issues": [{"section": "market|technical|legal|hr|financial", "severity": "high|medium|low",
 "issue": "وصف محدد", "fix": "التصحيح المطلوب"}]}. إن لم توجد ملاحظات جوهرية أعد قائمة فارغة."""
 
-EXEC_PROMPT = """أنت شريك في بيت خبرة تكتب الملخص التنفيذي لدراسة جدوى بمبدأ الهرم: النتيجة أولاً.
-التوصية محسومة مسبقاً وتُعطى لك؛ لا تغيّرها، بل اشرح أسبابها في 3 إلى 5 نقاط مدعومة بالأرقام والإحالات،
-ثم أهم شرطين أو ثلاثة للنجاح، ثم الخطوات التالية المقترحة. 250 إلى 400 كلمة."""
+EXEC_PROMPT = """أنت محلل بيانات تكتب ملخص ملف بيانات مشروع مبدئية: الأهم أولاً.
+قراءة المؤشرات محسوبة مسبقاً وتُعطى لك؛ لا تغيّرها، بل اعرض ما تقوله البيانات في 3 إلى 5 نقاط مدعومة بالأرقام والإحالات،
+ثم أهم البيانات التي تحتاج تحققاً، ثم البيانات الناقصة المقترح جمعها لاستكمال الدراسة لاحقاً. 250 إلى 400 كلمة.
+لا تصف الملف بأنه دراسة جدوى، ولا تقدّم توصية بالاستثمار أو عدمه."""
 
 
 def _json(raw: str) -> Dict[str, Any]:
@@ -109,6 +112,8 @@ def metrics_block(metrics: Dict[str, Any], scenarios: Dict[str, Dict[str, Any]],
         f"- EBITDA السنة 5: {_fmt_money(metrics.get('ebitda_y5'))}؛ هامش EBITDA في السنة 3: {_fmt_pct(metrics.get('ebitda_margin_y3'))}",
         f"- NPV شاملاً القيمة النهائية: {_fmt_money(metrics.get('npv_tv'))}؛ بدونها: {_fmt_money(metrics.get('npv_explicit'))}",
         f"- IRR المشروع: {_fmt_pct(metrics.get('irr_tv'))}؛ IRR حملة الأسهم: {_fmt_pct(metrics.get('irr_equity'))}؛ معدل الخصم: {_fmt_pct(wacc)}",
+        f"- حصة القيمة النهائية من NPV: {_fmt_pct(metrics.get('tv_share'))}"
+        + ("؛ تنبيه: NPV خلال 5 سنوات سالب، فالنتيجة الموجبة كلها من القيمة النهائية" if metrics.get("tv_dependent") else ""),
         f"- فترة الاسترداد: {'أكثر من 5 سنوات' if pb is None else f'{pb:.1f} سنة'}",
         f"- أدنى DSCR: {'غير متاح' if metrics.get('min_dscr') is None else f'{metrics['min_dscr']:.2f}x'}",
         f"- استغلال التعادل: {_fmt_pct(metrics.get('break_even_util'))}",
@@ -118,6 +123,17 @@ def metrics_block(metrics: Dict[str, Any], scenarios: Dict[str, Dict[str, Any]],
         sc = scenarios.get(name) or {}
         if sc:
             lines.append(f"- سيناريو {name}: NPV {_fmt_money(sc.get('npv_tv'))}، IRR {_fmt_pct(sc.get('irr_tv'))}")
+    annual = metrics.get("annual") or []
+    if annual:
+        u = metrics.get("units") or {}
+        lines.append(f"- الجدول السنوي لسيناريو الأساس (الكمية بوحدة {u.get('volume', '')}، والسعر {u.get('price', '')}):")
+        for r in annual:
+            lines.append(
+                f"  السنة {r['year']}: استغلال {r['util']:.0%}، كمية {r['volume']:,.0f}، سعر {r['price']:,.2f}، "
+                f"إيراد {r['revenue']:,.0f}، تكلفة متغيرة {r['var_cost']:,.0f}، ثابتة {r['fixed']:,.0f}، "
+                f"EBITDA {r['ebitda']:,.0f}، تدفق حر {r['fcf']:,.0f}"
+            )
+        lines.append("  استخدم هذه الكميات والأسعار كما هي ولا تستنتج غيرها من الإيراد.")
     if tornado:
         top = "، ".join(t["label"] for t in tornado[:3])
         lines.append(f"- أكثر المتغيرات تأثيراً على NPV (Tornado ±10%): {top}")
@@ -125,23 +141,24 @@ def metrics_block(metrics: Dict[str, Any], scenarios: Dict[str, Dict[str, Any]],
 
 
 def recommend(metrics: Dict[str, Any], wacc: Optional[float], undocumented: int, total: int) -> Dict[str, str]:
-    """التوصية بقواعد ثابتة قابلة للتدقيق، لا بحكم النموذج اللغوي."""
+    """قراءة المؤشرات بقواعد ثابتة قابلة للتدقيق، لا بحكم النموذج اللغوي."""
     npv = metrics.get("npv_tv") or 0.0
     irr = metrics.get("irr_tv")
     dscr = metrics.get("min_dscr")
     coverage = (total - undocumented) / total if total else 0.0
     reasons: List[str] = []
     if npv <= 0 or (irr is not None and wacc is not None and irr < wacc):
-        verdict, code = "غير مجدٍ بالفرضيات الحالية", "NO_GO"
+        verdict, code = "سلبية بالفرضيات الحالية", "NO_GO"
         reasons.append("صافي القيمة الحالية غير موجب أو العائد الداخلي دون معدل الخصم.")
     else:
-        verdict, code = "مجدٍ", "GO"
+        verdict, code = "إيجابية مبدئياً", "GO"
         if dscr is not None and dscr < 1.2:
-            verdict, code = "مجدٍ بشروط", "CONDITIONAL"
-            reasons.append(f"أدنى تغطية لخدمة الدين {dscr:.2f}x أقل من 1.2x المعتادة لدى البنوك.")
+            verdict, code = "متباينة وتحتاج تحققاً", "CONDITIONAL"
+            reasons.append("التدفق النقدي لا يغطي خدمة الدين في سنة واحدة على الأقل (تغطية سالبة)." if dscr < 0 else
+                           f"أدنى تغطية لخدمة الدين {dscr:.2f}x أقل من 1.2x المعتادة لدى البنوك.")
         if coverage < 0.5:
-            verdict, code = "مجدٍ بشروط", "CONDITIONAL"
-            reasons.append(f"نسبة الفرضيات الموثقة بمصدر {coverage:.0%} فقط؛ يلزم تحقق ميداني قبل الالتزام.")
+            verdict, code = "متباينة وتحتاج تحققاً", "CONDITIONAL"
+            reasons.append(f"نسبة الفرضيات الموثقة بمصدر {coverage:.0%} فقط؛ يلزم تحقق ميداني من البيانات.")
     return {"verdict": verdict, "code": code, "conditions": " ".join(reasons)}
 
 
@@ -203,7 +220,7 @@ class StudyTeam:
             + (f"\nملاحظات المدقق الواجب تصحيحها:\n{feedback}\n" if feedback else "")
             + f"\nمؤشرات النموذج المالي:\n{ctx['metrics_block']}\n\nمقتطفات البحث:\n{ctx['snippets']}"
         )
-        text = self._ask(f"أنت خبير {sec['title']} في بيت خبرة استشاري.\n{COMMON_RULES}", prompt, tracker)
+        text = self._ask(f"أنت خبير {sec['title']} في فريق جمع بيانات المشاريع.\n{COMMON_RULES}", prompt, tracker)
         return check_citations(text, ctx["n_sources"])["text"]
 
     def _risks(self, ctx: Dict[str, Any], tracker) -> List[Dict[str, Any]]:
@@ -296,7 +313,7 @@ class StudyTeam:
         try:
             executive = self._ask(
                 f"{EXEC_PROMPT}\n{COMMON_RULES}",
-                f"المشروع: {project} | {location}\nالتوصية المحسومة: {rec['verdict']}. {rec['conditions']}\n\n"
+                f"المشروع: {project} | {location}\nقراءة المؤشرات: {rec['verdict']}. {rec['conditions']}\n\n"
                 f"مؤشرات النموذج:\n{ctx['metrics_block']}\n\n"
                 + "\n\n".join(f"=== {SECTIONS[k]['title']} ===\n{v[:2500]}" for k, v in sections.items()),
                 tracker,
@@ -304,7 +321,7 @@ class StudyTeam:
             executive = check_citations(executive, ctx["n_sources"])["text"]
         except Exception as exc:  # noqa: BLE001
             logger.error("فشل الملخص التنفيذي: %s", exc)
-            executive = f"التوصية: {rec['verdict']}. {rec['conditions']}"
+            executive = f"قراءة المؤشرات: {rec['verdict']}. {rec['conditions']}"
 
         return StudyDraft(plan=plan, sections=sections, risks=risks, executive=executive,
                           recommendation=rec, qa_notes=qa_notes)

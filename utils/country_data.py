@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -19,7 +20,7 @@ import requests
 
 logger = logging.getLogger("CastlixCountryData")
 
-WB_URL = "https://api.worldbank.org/v2/country/{iso3}/indicator/{ind}?format=json&mrnev=1"
+WB_URL = "https://api.worldbank.org/v2/country/{iso3}/indicator/{ind}?format=json&mrnev={n}"
 WB_PAGE = "https://data.worldbank.org/indicator/{ind}?locations={iso2}"
 
 # اسم الدولة (عربي/إنجليزي/مدن رئيسية) ← (ISO3, ISO2, الاسم العربي)
@@ -44,7 +45,56 @@ _COUNTRIES: List[Tuple[Tuple[str, ...], str, str, str]] = [
     (("تركيا", "turkey", "türkiye", "اسطنبول"), "TUR", "TR", "تركيا"),
     (("باكستان", "pakistan"), "PAK", "PK", "باكستان"),
     (("الهند", "india"), "IND", "IN", "الهند"),
+    (("نيجيريا", "nigeria", "لاغوس"), "NGA", "NG", "نيجيريا"),
+    (("إثيوبيا", "اثيوبيا", "ethiopia"), "ETH", "ET", "إثيوبيا"),
+    (("كينيا", "kenya", "نيروبي"), "KEN", "KE", "كينيا"),
+    (("تنزانيا", "tanzania"), "TZA", "TZ", "تنزانيا"),
+    (("النيجر", "niger"), "NER", "NE", "النيجر"),
+    (("بوركينا", "burkina"), "BFA", "BF", "بوركينا فاسو"),
+    (("الكاميرون", "cameroon"), "CMR", "CM", "الكاميرون"),
+    (("السنغال", "senegal", "داكار"), "SEN", "SN", "السنغال"),
+    (("الصومال", "somalia", "مقديشو"), "SOM", "SO", "الصومال"),
+    (("موريتانيا", "mauritania", "نواكشوط"), "MRT", "MR", "موريتانيا"),
+    (("جيبوتي", "djibouti"), "DJI", "DJ", "جيبوتي"),
+    (("الصين", "china"), "CHN", "CN", "الصين"),
+    (("الولايات المتحدة", "أمريكا", "امريكا", "usa", "united states"), "USA", "US", "الولايات المتحدة"),
+    (("بريطانيا", "المملكة المتحدة", "united kingdom", "لندن"), "GBR", "GB", "المملكة المتحدة"),
+    (("ألمانيا", "المانيا", "germany"), "DEU", "DE", "ألمانيا"),
+    # أخيراً لأن «مالي» جزء من كلمات أخرى (الصومالي، شمالي)
+    (("جمهورية مالي", "باماكو"), "MLI", "ML", "مالي"),
 ]
+
+# علاوة مخاطر الدولة (Country Risk Premium) — Damodaran، تحديث 5 يناير 2026
+CRP_SOURCE = "Damodaran, Country Default Spreads and Risk Premiums (يناير 2026): https://pages.stern.nyu.edu/~adamodar/New_Home_Page/datafile/ctryprem.html"
+CRP: Dict[str, float] = {
+    "OMN": 0.0285, "SAU": 0.0078, "ARE": 0.0064, "QAT": 0.0064, "KWT": 0.0091, "BHR": 0.0712,
+    "EGY": 0.0971, "JOR": 0.0466, "SDN": 0.2666, "MAR": 0.0324, "DZA": 0.0583, "TUN": 0.0971,
+    "IRQ": 0.0971, "YEM": 0.1554, "LBN": 0.2666, "LBY": 0.0390, "TUR": 0.0466, "NGA": 0.0841,
+    "ETH": 0.1166, "KEN": 0.0971, "TZA": 0.0583, "NER": 0.1295, "MLI": 0.1166, "BFA": 0.0971,
+    "CMR": 0.0971, "SEN": 0.0971, "SOM": 0.1295, "IND": 0.0285, "PAK": 0.0971, "USA": 0.0023,
+    "GBR": 0.0078, "DEU": 0.0, "CHN": 0.0091,
+}
+# دول غير مصنفة في الجدول: تُقاس على دول الجوار (ثقة Medium)
+CRP_PROXY: Dict[str, Tuple[Tuple[str, ...], str]] = {
+    "TCD": (("CMR", "NER"), "الكاميرون والنيجر"),
+    "MRT": (("SEN", "MLI"), "السنغال ومالي"),
+    "DJI": (("ETH", "SOM"), "إثيوبيا والصومال"),
+    "SYR": (("LBN", "IRQ"), "لبنان والعراق"),
+}
+# معدل أساس لمشروع صغير في سوق ناضج (عائد خالٍ من المخاطر + علاوة سوق + علاوة حجم وسيولة)
+BASE_DISCOUNT = 0.10
+
+
+def country_risk_premium(iso3: str) -> Optional[Tuple[float, str, str]]:
+    """يعيد (العلاوة، وصف المصدر، الثقة) أو None."""
+    if iso3 in CRP:
+        return CRP[iso3], f"علاوة مخاطر الدولة {CRP[iso3]:.2%}. {CRP_SOURCE}", "High"
+    if iso3 in CRP_PROXY:
+        peers, names = CRP_PROXY[iso3]
+        val = sum(CRP[p] for p in peers) / len(peers)
+        return val, (f"الدولة غير مصنفة؛ علاوة مخاطر مقدّرة {val:.2%} بمتوسط دول الجوار ({names}). "
+                     f"{CRP_SOURCE}"), "Medium"
+    return None
 
 # ضريبة دخل الشركات (المعدل العام) — للتحقق: PwC Worldwide Tax Summaries
 TAX_SOURCE = "https://taxsummaries.pwc.com/{slug}/corporate/taxes-on-corporate-income"
@@ -57,6 +107,10 @@ CORPORATE_TAX: Dict[str, Tuple[float, str, str]] = {
     "BHR": (0.0, "bahrain", "0% عموماً، مع استثناءات قطاع النفط والشركات متعددة الجنسيات الكبيرة"),
     "EGY": (0.225, "egypt", "22.5%"),
     "JOR": (0.20, "jordan", "20% للقطاعات العامة"),
+    "TCD": (0.35, "chad", "35% (الحد الأدنى للضريبة 1.5% من رقم الأعمال)"),
+    "NGA": (0.30, "nigeria", "30% للشركات الكبيرة"),
+    "KEN": (0.30, "kenya", "30% للشركات المقيمة"),
+    "MAR": (0.20, "morocco", "20% للأرباح حتى 100 مليون درهم"),
 }
 
 # نطاقات رسمية موثوقة لكل دولة تُستخدم في جولة البحث الرسمية
@@ -72,10 +126,11 @@ OFFICIAL_DOMAINS: Dict[str, List[str]] = {
 }
 GLOBAL_DOMAINS = ["worldbank.org", "imf.org", "comtrade.un.org", "fao.org", "unido.org", "oecd.org"]
 
+# المؤشر ← (الرمز، الوصف، عدد السنوات للمتوسط). التضخم يُؤخذ متوسط 5 سنوات لأن سنة واحدة مضللة
 INDICATORS = {
-    "inflation": ("FP.CPI.TOTL.ZG", "التضخم (أسعار المستهلك، %)"),
-    "lending_rate": ("FR.INR.LEND", "سعر فائدة الإقراض (%)"),
-    "gdp_growth": ("NY.GDP.MKTP.KD.ZG", "نمو الناتج المحلي الحقيقي (%)"),
+    "inflation": ("FP.CPI.TOTL.ZG", "التضخم (أسعار المستهلك، %)", 5),
+    "lending_rate": ("FR.INR.LEND", "سعر فائدة الإقراض (%)", 1),
+    "gdp_growth": ("NY.GDP.MKTP.KD.ZG", "نمو الناتج المحلي الحقيقي (%)", 5),
 }
 
 
@@ -85,21 +140,28 @@ def resolve_country(location: str) -> Optional[Dict[str, str]]:
     for names, iso3, iso2, name_ar in _COUNTRIES:
         if any(n in low for n in names):
             return {"iso3": iso3, "iso2": iso2, "name_ar": name_ar}
+    # «مالي» كلمة مستقلة فقط
+    if re.search(r"(?<!\w)(مالي|mali)(?!\w)", low):
+        return {"iso3": "MLI", "iso2": "ML", "name_ar": "مالي"}
     return None
 
 
 @lru_cache(maxsize=256)
-def _wb_value(iso3: str, indicator: str) -> Optional[Tuple[float, str]]:
+def _wb_value(iso3: str, indicator: str, years: int = 1) -> Optional[Tuple[float, str]]:
+    """أحدث قيمة، أو متوسط آخر `years` قيم متاحة (يعيد القيمة ونطاق السنوات)."""
     if os.getenv("CASTLIX_OFFLINE") == "1":
         return None
     try:
-        r = requests.get(WB_URL.format(iso3=iso3, ind=indicator), timeout=10)
+        r = requests.get(WB_URL.format(iso3=iso3, ind=indicator, n=years), timeout=10)
         r.raise_for_status()
         data = r.json()
         rows = data[1] if isinstance(data, list) and len(data) > 1 and data[1] else []
-        for row in rows:
-            if row.get("value") is not None:
-                return float(row["value"]), str(row.get("date", ""))
+        vals = [(float(row["value"]), str(row.get("date", ""))) for row in rows if row.get("value") is not None]
+        if vals:
+            if len(vals) == 1:
+                return vals[0]
+            avg = sum(v for v, _ in vals) / len(vals)
+            return avg, f"متوسط {vals[-1][1]}–{vals[0][1]}"
     except (requests.RequestException, ValueError, KeyError, IndexError) as exc:
         logger.warning("تعذر جلب %s لـ %s من البنك الدولي: %s", indicator, iso3, exc)
     return None
@@ -111,8 +173,8 @@ def macro_indicators(location: str) -> Dict[str, Any]:
     if not c:
         return {"country": None, "values": {}}
     values: Dict[str, Dict[str, Any]] = {}
-    for key, (ind, label) in INDICATORS.items():
-        got = _wb_value(c["iso3"], ind)
+    for key, (ind, label, years) in INDICATORS.items():
+        got = _wb_value(c["iso3"], ind, years)
         if got:
             val, year = got
             values[key] = {
@@ -157,7 +219,14 @@ def macro_overrides(location: str) -> Tuple[Dict[str, Dict[str, Any]], List[str]
                      "source": f"ضريبة دخل الشركات في {c['name_ar']}: {note}. "
                                + TAX_SOURCE.format(slug=slug),
                      "confidence": "Medium"}
-    missing = [k for k in ("inflation", "interest", "tax") if k not in ov]
+    crp = country_risk_premium(c["iso3"])
+    if crp:
+        val, src, conf = crp
+        w = BASE_DISCOUNT + val
+        ov["wacc"] = {"base": w, "down": w + 0.02, "up": max(0.06, w - 0.015),
+                      "source": f"معدل خصم = معدل أساس {BASE_DISCOUNT:.0%} لمشروع صغير + {src}",
+                      "confidence": conf}
+    missing = [k for k in ("inflation", "interest", "tax", "wacc") if k not in ov]
     if missing:
         notes.append(f"بيانات رسمية غير متاحة لـ {c['name_ar']}: {', '.join(missing)} (بقيت افتراضية).")
     return ov, notes

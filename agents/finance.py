@@ -87,7 +87,7 @@ class Assumption:
 ORDER = [
     "capex", "capacity", "util_y1", "util_step", "util_max", "price", "price_growth",
     "var_cost", "fixed_opex", "inflation", "wacc", "debt_share", "interest", "tenor",
-    "tax", "dep_life", "nwc_pct", "terminal_g"
+    "tax", "dep_life", "nwc_pct", "terminal_g", "grace"
 ]
 FIRST_ROW = 8
 ROW = {k: FIRST_ROW + i for i, k in enumerate(ORDER)}
@@ -171,6 +171,7 @@ def default_assumptions(
         Assumption("dep_life", "FIN-06", "العمر الإنتاجي للإهلاك (قسط ثابت)", "سنة", 10, 10, 10, "int"),
         Assumption("nwc_pct", "FIN-07", "رأس المال العامل كنسبة من الإيراد", "%", 0.10, 0.12, 0.08, "pct"),
         Assumption("terminal_g", "FIN-08", "نمو القيمة النهائية (Gordon)", "%", 0.02, 0.01, 0.025, "pct"),
+        Assumption("grace", "FIN-09", "فترة السماح قبل سداد أصل الدين (فوائد فقط)", "سنة", 1, 1, 1, "int"),
     ]
     by_key = {a.key: a for a in lib}
     for key, ov in overrides.items():
@@ -195,6 +196,7 @@ def params_for(assumptions: List[Assumption], scenario: str = "base") -> Params:
         var_cost=v["var_cost"], fixed_opex=v["fixed_opex"], inflation=v["inflation"],
         wacc=v["wacc"], debt_share=v["debt_share"], interest=v["interest"], tenor=int(v["tenor"]),
         tax=v["tax"], dep_life=int(v["dep_life"]), nwc_pct=v["nwc_pct"], terminal_g=v["terminal_g"],
+        grace=int(v["grace"]),
     )
 
 
@@ -235,7 +237,7 @@ def _sheet_assumptions(wb: Workbook, items: List[Assumption], project: str) -> N
     ws = wb.active
     ws.title = "Assumptions"
     ws.sheet_view.rightToLeft = True
-    ws["A1"].value = "CASTLIX ADVISORY | سجل الفرضيات ومحرك السيناريوهات"
+    ws["A1"].value = "CASTLIX | سجل الفرضيات ومحرك السيناريوهات"
     ws["A1"].font = F_TITLE
     ws["A2"].value = f"المشروع: {project}"
     ws["A2"].font = F_NOTE
@@ -347,7 +349,8 @@ def _sheet_model(wb: Workbook) -> None:
             g["dep"] = f"=IF({t}<={A('dep_life')},{A('capex')}/{A('dep_life')},0)"
             g["ebit"] = f"={col}{R['ebitda']}-{col}{R['dep']}"
             g["d_open"] = f"={prev}{R['d_close']}"
-            g["repay"] = f"=IF({t}<={A('tenor')},MIN({col}{R['d_open']},$C${R['d_close']}/{A('tenor')}),0)"
+            g["repay"] = (f"=IF(AND({t}>{A('grace')},{t}<={A('grace')}+{A('tenor')}),"
+                          f"MIN({col}{R['d_open']},$C${R['d_close']}/{A('tenor')}),0)")
             g["d_close"] = f"={col}{R['d_open']}-{col}{R['repay']}"
             g["interest"] = f"={col}{R['d_open']}*{A('interest')}"
             g["ebt"] = f"={col}{R['ebit']}-{col}{R['interest']}"
@@ -358,8 +361,8 @@ def _sheet_model(wb: Workbook) -> None:
             g["capex"] = 0
             g["utax"] = f"=MAX(0,{col}{R['ebit']})*{A('tax')}"
             g["fcf"] = f"={col}{R['ebitda']}-{col}{R['utax']}-{col}{R['dnwc']}-{col}{R['capex']}"
-            g["tv"] = (f"=IF({A('wacc')}>{A('terminal_g')},{col}{R['fcf']}*(1+{A('terminal_g')})"
-                       f"/({A('wacc')}-{A('terminal_g')}),0)") if i == HORIZON else 0
+            g["tv"] = (f"=IF({A('wacc')}>{A('terminal_g')},MAX(0,{col}{R['fcf']}*(1+{A('terminal_g')})"
+                       f"/({A('wacc')}-{A('terminal_g')})),0)") if i == HORIZON else 0
             g["cum"] = f"={prev}{R['cum']}+{col}{R['fcf']}"
             g["pb"] = (f"=IF(AND({prev}{R['cum']}<0,{col}{R['cum']}>=0),({t}-1)+(-{prev}{R['cum']})/{col}{R['fcf']},0)")
             g["cfads"] = f"={col}{R['ebitda']}-{col}{R['tax']}-{col}{R['dnwc']}"
@@ -405,7 +408,7 @@ def _sheet_checks(wb: Workbook) -> None:
         ("مدة السداد والإهلاك ≥ 1 سنة", f'=IF(AND({A("tenor")}>=1,{A("dep_life")}>=1),"OK","CHECK")'),
         ("الدين لا يصبح سالباً", f'=IF(MIN(Model!C{R["d_close"]}:{last_col}{R["d_close"]})>=-0.5,"OK","CHECK")'),
         ("الدين مسدد بالكامل خلال الأفق إن كانت المدة ≤ 5",
-         f'=IF({A("tenor")}<={HORIZON},IF(ABS(Model!{last_col}{R["d_close"]})<0.5,"OK","CHECK"),"OK")'),
+         f'=IF({A("grace")}+{A("tenor")}<={HORIZON},IF(ABS(Model!{last_col}{R["d_close"]})<0.5,"OK","CHECK"),"OK")'),
         ("خلو الأوراق من أخطاء الصيغ", f'=IF(SUMPRODUCT(--ISERROR(Model!C6:{last_col}{R["eq"]}))=0,"OK","CHECK")'),
     ]
     for i, (label, f) in enumerate(checks, start=4):
@@ -425,7 +428,7 @@ def _sheet_summary(wb: Workbook, project: str, location: str, capital_note: str)
     ws = wb.create_sheet("Summary", 0)
     ws.sheet_view.rightToLeft = True
     last = YEAR_COLS[-1]
-    ws["A1"].value = "CASTLIX ADVISORY | الملخص التنفيذي للنموذج المالي"
+    ws["A1"].value = "CASTLIX | ملخص البيانات المالية المبدئية"
     ws["A1"].font = F_TITLE
     ws["A2"].value = f"المشروع: {project}  |  الموقع: {location}"
     ws["A2"].font = F_NOTE
@@ -472,10 +475,10 @@ def _sheet_summary(wb: Workbook, project: str, location: str, capital_note: str)
 
     notes = [
         "حدود النموذج (للقارئ المتخصص):",
-        "• تدفقات سنوية؛ الإنفاق الرأسمالي كله في السنة 0؛ لا فترة سماح ولا ترحيل خسائر ضريبية.",
-        "• القيمة النهائية بطريقة Gordon وتشكّل غالباً نسبة كبيرة من NPV — اقرأ NPV بدونها أيضاً.",
+        "• تدفقات سنوية؛ الإنفاق الرأسمالي كله في السنة 0؛ سداد الدين يبدأ بعد فترة السماح (FIN-09)؛ لا ترحيل خسائر ضريبية.",
+        "• القيمة النهائية بطريقة Gordon ولا تقل عن صفر (خيار إيقاف المشروع)، وتشكّل غالباً نسبة كبيرة من NPV — اقرأ NPV بدونها أيضاً.",
         "• ورقة Sensitivity قيم ثابتة محسوبة بنسخة بايثون مطابقة؛ لا تتحدث عند تعديل الفرضيات يدوياً.",
-        "• هذا النموذج أداة تحليل أولية ولا يُعدّ استشارة مالية أو قانونية أو ضريبية.",
+        "• هذا النموذج أداة تحليل أولية ولا يُعدّ دراسة جدوى ولا استشارة مالية أو قانونية أو ضريبية.",
     ]
     for i, n in enumerate(notes, start=22):
         ws[f"A{i}"].value = n
@@ -607,7 +610,18 @@ class FinancialModelingAgent:
         wb, items, warnings, _ = self.build_workbook(project_idea, location, capital_text, overrides)
         buf = io.BytesIO()
         wb.save(buf)
-        base = run_model(params_for(items, "base"))["metrics"]
+        full = run_model(params_for(items, "base"))
+        s = full["series"]
+        base = dict(full["metrics"])
+        # الجدول السنوي لسيناريو الأساس: يُعطى للكتّاب كي لا يستنتجوا الكميات من الإيراد
+        base["annual"] = [
+            {"year": t, "util": s["util"][t], "volume": s["vol"][t], "price": s["price"][t], "revenue": s["rev"][t],
+             "var_cost": s["varc"][t], "fixed": s["fixed"][t], "ebitda": s["ebitda"][t], "fcf": s["fcf"][t],
+             "dscr": s["dscr"][t]}
+            for t in range(1, HORIZON + 1)
+        ]
+        units = {a.key: a.unit for a in items}
+        base["units"] = {"volume": units.get("capacity", ""), "price": units.get("price", "")}
         undocumented = sum(1 for a in items if a.confidence == "Low")
         if undocumented:
             warnings.append(f"{undocumented} من {len(items)} فرضية غير موثقة (Low) — النتائج أولية فقط.")

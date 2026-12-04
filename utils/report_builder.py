@@ -1,5 +1,5 @@
 """
-report_builder.py — يبني تقرير دراسة الجدوى الكامل كملف Word (DOCX) من اليمين لليسار بالهوية البصرية.
+report_builder.py — يبني ملف بيانات المشروع كملف Word (DOCX) من اليمين لليسار بالهوية البصرية.
 
 اخترنا DOCX لأن Word وGoogle Docs يعرضان العربية وتشكيلها واتجاهها بشكل صحيح دون تضمين خطوط،
 ويستطيع العميل التعديل عليه وتصديره PDF مباشرة.
@@ -193,12 +193,12 @@ def build_feasibility_docx(
     for _ in range(5):
         doc.add_paragraph()
     _para(doc, brand.COMPANY_NAME_AR, 13, True, GOLD, center=True)
-    _para(doc, "دراسة جدوى اقتصادية", 26, True, NAVY, center=True)
+    _para(doc, "بيانات مشروع مبدئية", 26, True, NAVY, center=True)
     _para(doc, project, 18, True, NAVY, center=True)
     _para(doc, f"الموقع: {location}  |  رأس المال: {capital or 'تقدير آلي'}", 12, color=MUTED, center=True)
     _para(doc, f"تاريخ الإصدار: {today}", 11, color=MUTED, center=True)
     doc.add_paragraph()
-    _para(doc, f"التوصية: {draft.recommendation['verdict']}", 16, True, GOLD, center=True)
+    _para(doc, f"قراءة المؤشرات: {draft.recommendation['verdict']}", 16, True, GOLD, center=True)
     for _ in range(6):
         doc.add_paragraph()
     _para(doc, brand.DISCLAIMER_TEXT, 8.5, color=MUTED, center=True)
@@ -206,17 +206,17 @@ def build_feasibility_docx(
 
     # ---- المحتويات ----
     _heading(doc, "المحتويات", 1)
-    toc = ["1. الملخص التنفيذي", "2. نظرة عامة على المشروع"] + [
+    toc = ["1. ملخص البيانات", "2. نظرة عامة على المشروع"] + [
         f"{i}. {SECTIONS[k]['title']}" for i, k in enumerate(["market", "technical", "legal", "hr", "financial"], 3)
-    ] + ["8. المخاطر وخطط التخفيف", "9. التوصية والخطوات التالية",
+    ] + ["8. المخاطر وخطط التخفيف", "9. قراءة المؤشرات والخطوات التالية",
          "ملحق أ: سجل الفرضيات ومصادرها", "ملحق ب: المصادر", "ملحق ج: تقرير التدقيق والجودة"]
     for line in toc:
         _para(doc, line, 12)
     _page_break(doc)
 
-    # ---- 1. الملخص التنفيذي ----
-    _heading(doc, "1. الملخص التنفيذي", 1)
-    _para(doc, f"التوصية: {draft.recommendation['verdict']}", 14, True, GOLD)
+    # ---- 1. ملخص البيانات ----
+    _heading(doc, "1. ملخص البيانات", 1)
+    _para(doc, f"قراءة المؤشرات: {draft.recommendation['verdict']}", 14, True, GOLD)
     if draft.recommendation.get("conditions"):
         _para(doc, draft.recommendation["conditions"], 11, color=MUTED)
     pb = metrics.get("payback")
@@ -269,9 +269,9 @@ def build_feasibility_docx(
         _para(doc, "تعذّر إعداد مصفوفة المخاطر آلياً؛ تتطلب إعداداً يدوياً.", 11, color=MUTED)
 
     # ---- 9. التوصية ----
-    _heading(doc, "9. التوصية والخطوات التالية", 1)
-    _para(doc, f"التوصية: {draft.recommendation['verdict']}", 13, True, NAVY)
-    _para(doc, "أساس التوصية: قاعدة ثابتة على مؤشرات النموذج المالي (صافي القيمة الحالية موجب، والعائد الداخلي أعلى "
+    _heading(doc, "9. قراءة المؤشرات والخطوات التالية", 1)
+    _para(doc, f"قراءة المؤشرات: {draft.recommendation['verdict']}", 13, True, NAVY)
+    _para(doc, "أساس القراءة: قاعدة ثابتة على مؤشرات النموذج المالي (صافي القيمة الحالية موجب، والعائد الداخلي أعلى "
                "من معدل الخصم، وتغطية خدمة الدين 1.2x أو أكثر، وتوثيق نصف الفرضيات على الأقل بمصادر).", 10, color=MUTED)
     low = [a for a in assumptions if a.get("confidence") == "Low"]
     if low:

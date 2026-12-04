@@ -1,8 +1,8 @@
 """
-bot.py — بوت Castlix Advisory على تليجرام (النسخة الاستشارية والمؤسسية المحدثة).
+bot.py — بوت Castlix (القلعة الرقمية) على تليجرام لجمع معلومات وبيانات السوق وترتيبها في ملفات.
 
 الميزات المدمجة:
-  * واجهة تترحيبية رصينة بأسلوب بيوت الخبرة والاستشارات العالمية.
+  * واجهة ترحيبية رصينة.
   * منسق حوار ذكي (ChatOrchestrator) يفهم اللهجات ويدعم التبديل التلقائي بين النماذج (Auto-Failover).
   * تكامل دائم مع PostgreSQL لحفظ المشاريع، الفواتير، وسجلات التكاليف.
   * إدارة الجلسات والأقفال التشغيلية اللحظية عبر Redis.
@@ -43,7 +43,9 @@ from redis_cache import cache
 from utils.cost_tracker import CostTracker
 from utils.doc_parser import DocParseError, parse_financial_document
 from utils.invoice_generator import InvoiceGenerator
-from utils.report_pdf import build_feasibility_pdf, short_title
+from utils.country_data import resolve_country
+from utils.report_pdf import build_project_pdf, short_title
+from utils.trade_data import trade_findings
 from utils.telegram_text import esc, safe_send
 
 logging.basicConfig(
@@ -117,12 +119,12 @@ async def whoami(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data.clear()
     keyboard = [
-        ["1️⃣ دراسة جدوى مشروع جديد", "2️⃣ تحليل وتشخيص شركة قائمة"],
+        ["1️⃣ جمع بيانات مشروع جديد", "2️⃣ جمع بيانات شركة قائمة"],
         ["📄 طلب عرض سعر / فاتورة"]
     ]
     await update.message.reply_text(
-        "🏛 <b>Castlix Advisory — القلعة الرقمية للاستشارات</b>\n"
-        "أهلاً بك. أنا مستشارك الاستثماري والمالي. يرجى اختيار مسار العمل المطلوب:",
+        "🏛 <b>Castlix — القلعة الرقمية</b>\n"
+        "أهلاً بك. أجمع لك معلومات وبيانات السوق وأرتبها في ملفات جاهزة لاستخدامها في دراستك. اختر المسار المطلوب:",
         reply_markup=ReplyKeyboardMarkup(keyboard, one_time_keyboard=True, resize_keyboard=True),
         parse_mode="HTML"
     )
@@ -134,10 +136,10 @@ async def choose_track(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     if "مشروع جديد" in choice:
         context.user_data["service_type"] = "NEW_PROJECT"
         await update.message.reply_text(
-            "🚀 <b>مسار دراسة الجدوى الاستثمارية والنمذجة المالية</b>\n\n"
-            "أهلاً بك. يرجى تزويدي بفكرة المشروع، النطاق الجغرافي المستهدف، "
-            "ورأس المال المبدئي المقترح (أو توضيح رغبتك في تقديره آلياً بحسب مؤشرات السوق).\n\n"
-            "👈 <i>ما هو النشاط الاستثماري المقترح؟</i>",
+            "🚀 <b>جمع بيانات مشروع جديد</b>\n\n"
+            "يرجى تزويدي بفكرة المشروع، والنطاق الجغرافي المستهدف، "
+            "ورأس المال المبدئي إن وُجد (أو اطلب تقديره آلياً من بيانات السوق).\n\n"
+            "👈 <i>ما هو المشروع؟</i>",
             reply_markup=ReplyKeyboardRemove(),
             parse_mode="HTML"
         )
@@ -146,7 +148,7 @@ async def choose_track(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     if "شركة قائمة" in choice:
         context.user_data["service_type"] = "EXISTING_BUSINESS"
         await update.message.reply_text(
-            "📈 <b>التشخيص المالي والتنافسي للمنشآت القائمة</b>\n\n"
+            "📈 <b>جمع وترتيب بيانات منشأة قائمة</b>\n\n"
             "⚠️ هذا المسار قيد التطوير: نقوم باستلام بياناتك وقوائمك المالية بأمان لحفظ الطلب وفحصه.\n\n"
             "👈 <b>ما اسم الشركة وفي أي قطاع ودولة تعمل؟</b>",
             reply_markup=ReplyKeyboardRemove(),
@@ -162,7 +164,7 @@ async def choose_track(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 
 
 # -----------------------------------------------------------------------------
-# طبقة الحوار الاستشاري الذكي
+# طبقة الحوار الذكي لاستيعاب المشروع
 # -----------------------------------------------------------------------------
 async def consultative_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     user_msg = update.message.text.strip()
@@ -181,6 +183,8 @@ async def consultative_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         context.user_data["location"] = intake.location
     if intake.capital:
         context.user_data["capital"] = intake.capital
+    if intake.known_figures:
+        context.user_data["known_figures"] = intake.known_figures[:600]
 
     cache.set_session(update.effective_user.id, context.user_data)
 
@@ -189,11 +193,14 @@ async def consultative_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         capital_disp = d.get("capital") or "تقدير آلي حسب معايير السوق"
         await update.message.reply_text(
             f"{esc(intake.conversational_reply)}\n\n"
-            "🏛 <b>نطاق الدراسة المعتمد مبدئياً:</b>\n"
+            "🏛 <b>نطاق جمع البيانات:</b>\n"
             f"• <b>المشروع:</b> {esc(d['project_idea'])}\n"
             f"• <b>الموقع الجغرافي:</b> {esc(d['location'])}\n"
-            f"• <b>رأس المال:</b> {esc(capital_disp)}\n\n"
-            "هل ترغب في إطلاق محرك أبحاث السوق والنمذجة المالية الآن؟ (نعم / تعديل)",
+            f"• <b>رأس المال:</b> {esc(capital_disp)}\n"
+            + (f"• <b>أرقام مؤكدة منك:</b> {esc(d['known_figures'])}\n" if d.get("known_figures") else "")
+            + "\n"
+            "💡 إن كانت لديك أرقام مؤكدة (الطاقة، أسعار الخام، عروض أسعار المعدات) أضفها الآن لتُعتمد بثقة مرتفعة.\n"
+            "هل نبدأ جمع البيانات الآن؟ (نعم / تعديل)",
             parse_mode="HTML"
         )
         return NEW_CONFIRM
@@ -203,7 +210,11 @@ async def consultative_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 
 async def new_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    if not is_yes(update.message.text):
+    text = (update.message.text or "").strip()
+    if not is_yes(text) and len(text) > 12:
+        # رسالة فيها تفاصيل أو أرقام جديدة: تُعالج مباشرة بدل طلب إعادة كتابتها
+        return await consultative_chat(update, context)
+    if not is_yes(text):
         await update.message.reply_text(
             "حسناً، تفضل بتوضيح التعديلات أو أي تفاصيل إضافية ترغب في تعديلها:",
             reply_markup=ReplyKeyboardRemove()
@@ -213,10 +224,10 @@ async def new_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
     uid = update.effective_user.id
     
     if not cache.acquire_lock(uid, timeout_seconds=PIPELINE_LOCK_SECONDS):
-        await update.message.reply_text("⏳ لديك دراسة قيد الإعداد والمعالجة بالفعل. يرجى الانتظار حتى اكتمالها.")
+        await update.message.reply_text("⏳ لديك طلب جمع بيانات قيد المعالجة بالفعل. يرجى الانتظار حتى اكتماله.")
         return ConversationHandler.END
 
-    await update.message.reply_text("⏳ بدأ محرك Castlix العمل والتحليل في الخلفية. ستصلك المخرجات مرحلياً فور جاهزيتها.")
+    await update.message.reply_text("⏳ بدأ Castlix جمع البيانات وترتيبها. ستصلك الملفات فور جاهزيتها.")
     data = dict(context.user_data)
     context.application.create_task(run_new_project(context.application, update.effective_chat.id, uid, data))
     return ConversationHandler.END
@@ -238,7 +249,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
     try:
         # 1. أبحاث ومسح السوق
         if config.TAVILY_API_KEY:
-            await safe_send(bot, chat_id, f"🔎 <b>{esc(title)}</b>\nجاري البحث في السوق والمنافسين...")
+            await safe_send(bot, chat_id, f"🔎 <b>{esc(title)}</b>\nجاري جمع بيانات السوق والمنافسين...")
             try:
                 agent = MarketResearchAgent()
                 market = await asyncio.to_thread(agent.conduct_research, data["project_idea"], data["location"], tracker) or {}
@@ -247,7 +258,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
             except Exception as exc:
                 logger.exception("market failure")
                 tracker.stage("market", f"failed: {type(exc).__name__}")
-                data_notes.append("تعذّر استكمال مسح السوق آلياً؛ بُنيت الدراسة على الفرضيات الافتراضية.")
+                data_notes.append("تعذّر استكمال مسح السوق آلياً؛ رُتّبت البيانات المالية على الفرضيات الافتراضية.")
         else:
             tracker.stage("market", "skipped: TAVILY_API_KEY")
 
@@ -266,6 +277,17 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 except Exception as exc:
                     logger.exception("supplementary search error")
                     tracker.stage("planner", f"failed: {type(exc).__name__}")
+            # بيانات التجارة الرسمية (UN Comtrade) لرموز HS التي حددها المخطط
+            hs = [h for h in (plan.get("hs_codes") or []) if isinstance(h, str)]
+            if hs:
+                try:
+                    c = resolve_country(data["location"]) or {}
+                    trade = await asyncio.to_thread(trade_findings, hs, c.get("iso3"), c.get("name_ar", ""))
+                    market["findings"] = (market.get("findings") or []) + trade
+                    tracker.stage("trade", f"ok: {len(trade)} مقتطف Comtrade")
+                except Exception as exc:
+                    logger.exception("trade data error")
+                    tracker.stage("trade", f"failed: {type(exc).__name__}")
 
         # 2. استخراج الفرضيات من البحث وبيانات الدولة الرسمية (لا رقم بلا مصدر)
         overrides: Dict[str, Dict[str, Any]] = {}
@@ -278,6 +300,8 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 capex_usd,
                 market.get("findings") or [],
                 tracker,
+                None,
+                data.get("known_figures") or "",
             )
             tracker.stage("assumptions", f"ok: {len(overrides)} فرضية من البحث/البيانات الرسمية")
             data_notes.extend(notes)
@@ -286,7 +310,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
             tracker.stage("assumptions", f"failed: {type(exc).__name__}")
 
         # 3. بناء النموذج المالي التفاعلي
-        await safe_send(bot, chat_id, f"📐 <b>{esc(title)}</b>\nجاري بناء النموذج المالي...")
+        await safe_send(bot, chat_id, f"📐 <b>{esc(title)}</b>\nجاري ترتيب البيانات المالية...")
         try:
             fin = await asyncio.to_thread(
                 FinancialModelingAgent().generate_financial_model,
@@ -299,14 +323,14 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
             )
             tracker.stage("finance", "ok")
             buf = BytesIO(fin.file_bytes)
-            buf.name = "Castlix_Financial_Model.xlsx"
-            await bot.send_document(chat_id=chat_id, document=buf, caption=f"📊 النموذج المالي: {title}"[:1000])
+            buf.name = "Castlix_Financial_Data.xlsx"
+            await bot.send_document(chat_id=chat_id, document=buf, caption=f"📊 البيانات المالية: {title}"[:1000])
             data_notes.extend(fin.warnings)
         except Exception as exc:
             logger.exception("finance error")
             tracker.stage("finance", f"failed: {type(exc).__name__}")
             project_status = "failed"
-            await safe_send(bot, chat_id, f"❌ <b>{esc(title)}</b>\nتعذّر بناء النموذج المالي. تم إشعار الإدارة الفنية.")
+            await safe_send(bot, chat_id, f"❌ <b>{esc(title)}</b>\nتعذّر ترتيب البيانات المالية. تم إشعار الإدارة الفنية.")
 
         # 3-ب. فريق الوكلاء يكتب الدراسة ويدققها، ثم تُجمع كلها في ملف PDF واحد
         if fin:
@@ -314,7 +338,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
             wacc = next((a["base"] for a in fin.assumptions if a["key"] == "wacc"), None)
             draft = None
             if team.gateway.available_any():
-                await safe_send(bot, chat_id, f"📚 <b>{esc(title)}</b>\nجاري كتابة دراسة الجدوى وتدقيقها (عدة دقائق)...")
+                await safe_send(bot, chat_id, f"📚 <b>{esc(title)}</b>\nجاري ترتيب البيانات في ملف وتدقيقها (عدة دقائق)...")
                 try:
                     draft = await asyncio.to_thread(
                         team.run, data["project_idea"], data["location"], data.get("capital", ""), findings,
@@ -332,20 +356,20 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 reco = draft.recommendation if draft else recommend(
                     fin.metrics, wacc, fin.undocumented, fin.total_assumptions)
                 pdf_bytes = await asyncio.to_thread(
-                    build_feasibility_pdf, data["project_idea"], data["location"], data.get("capital", ""),
+                    build_project_pdf, data["project_idea"], data["location"], data.get("capital", ""),
                     draft, fin.metrics, fin.scenarios, fin.tornado, fin.assumptions, findings, market_html,
                     data_notes, reco,
                 )
                 pbuf = BytesIO(pdf_bytes)
-                pbuf.name = "Castlix_Feasibility_Study.pdf"
-                await bot.send_document(chat_id=chat_id, document=pbuf, caption=f"📘 دراسة جدوى: {title}"[:1000])
+                pbuf.name = "Castlix_Project_Data.pdf"
+                await bot.send_document(chat_id=chat_id, document=pbuf, caption=f"📘 بيانات مشروع: {title}"[:1000])
                 tracker.stage("pdf", "ok")
             except Exception as exc:
                 logger.exception("pdf error")
                 tracker.stage("pdf", f"failed: {type(exc).__name__}")
-                await safe_send(bot, chat_id, f"⚠️ <b>{esc(title)}</b>\nتعذّر إصدار ملف الدراسة؛ النموذج المالي مرفق أعلاه.")
+                await safe_send(bot, chat_id, f"⚠️ <b>{esc(title)}</b>\nتعذّر إصدار ملف البيانات؛ البيانات المالية مرفقة أعلاه.")
 
-        # 4. العرض الاستثماري للشركاء (Pitch Deck)
+        # 4. عرض تقديمي للبيانات (Gamma)
         if fin and config.GAMMA_API_KEY:
             try:
                 deck = await asyncio.to_thread(
@@ -363,7 +387,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                     deck_url = deck.get("url")
                     tracker.stage("presentation", "ok")
                     extra = f"\n📥 تصدير: {esc(deck['export_url'])}" if deck.get("export_url") else ""
-                    await safe_send(bot, chat_id, f"🎯 العرض الاستثماري: <b>{esc(title)}</b>\n{esc(deck_url)}{extra}")
+                    await safe_send(bot, chat_id, f"🎯 العرض التقديمي: <b>{esc(title)}</b>\n{esc(deck_url)}{extra}")
                 else:
                     tracker.stage("presentation", "failed")
                     await safe_send(bot, chat_id, "⚠️ لم يكتمل بناء العرض التقديمي.")
@@ -400,7 +424,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 if db:
                     db.close()
 
-        await safe_send(bot, chat_id, f"✅ اكتملت دراسة: <b>{esc(title)}</b>")
+        await safe_send(bot, chat_id, f"✅ اكتمل جمع بيانات: <b>{esc(title)}</b>")
     finally:
         cache.release_lock(user_id)
         await finish_tracker(app, tracker)
@@ -447,7 +471,7 @@ async def handle_invoice_details(update: Update, context: ContextTypes.DEFAULT_T
     await update.message.reply_text("⏳ جاري توليد وثيقة PDF الرسمية بالهوية المعتمدة...")
 
     items = [{
-        "desc": "خدمة إعداد دراسة جدوى ونمذجة مالية شاملة (Castlix Feasibility)",
+        "desc": "خدمة جمع وترتيب بيانات السوق للمشروع (Castlix)",
         "qty": 1,
         "rate": rate
     }]
@@ -506,7 +530,7 @@ async def existing_company_name(update: Update, context: ContextTypes.DEFAULT_TY
 
 async def existing_sector(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     context.user_data["sector"] = update.message.text.strip()[:200]
-    await update.message.reply_text("📌 <b>ما هو التحدي الرئيسي أو هدف التشخيص؟</b> (هوامش الربحية، سياسات التسعير، التوسع)", parse_mode="HTML")
+    await update.message.reply_text("📌 <b>ما هو الهدف من جمع البيانات؟</b> (هوامش الربحية، سياسات التسعير، التوسع)", parse_mode="HTML")
     return EXISTING_CHALLENGE
 
 
@@ -542,7 +566,7 @@ async def existing_docs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> i
         await update.message.reply_text("تمت المتابعة دون إرفاق ملفات.")
 
     await update.message.reply_text(
-        "🏛 <b>ملخص طلب التشخيص:</b>\n"
+        "🏛 <b>ملخص الطلب:</b>\n"
         f"• المنشأة: {esc(d['company_name'])}\n• القطاع: {esc(d['sector'])}\n• الهدف: {esc(d['challenge'])}\n"
         f"• المرفقات: {'مرفقة' if d['has_file'] else 'غير متوفرة'}\n\nهل ترغب في اعتماد وحفظ الطلب؟ (نعم / إلغاء)",
         parse_mode="HTML"
@@ -559,12 +583,12 @@ async def existing_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     tracker.add_llama_pages(d.get("parsed_pages", 0))
     tracker.stage("diagnostic_analysis", "skipped: قيد التطوير الميداني")
     await update.message.reply_text(
-        "📝 تم تسجيل الطلب بنجاح. سيتم مراجعة البيانات وموافاتكم بتقرير الفحص التشخيصي المعتمد.",
+        "📝 تم تسجيل الطلب بنجاح. سيتم ترتيب البيانات وموافاتكم بملف البيانات.",
         parse_mode="HTML"
     )
     await admin_notify(
         context.application,
-        f"📥 <b>طلب تشخيص منشأة جديد</b>\n• {esc(d.get('company_name'))} | {esc(d.get('sector'))}\n"
+        f"📥 <b>طلب بيانات منشأة جديد</b>\n• {esc(d.get('company_name'))} | {esc(d.get('sector'))}\n"
         f"• الهدف: {esc(d.get('challenge'))}\n• المرفقات: {esc(d.get('file_name', 'بدون ملف'))}"
     )
     await finish_tracker(context.application, tracker)
