@@ -43,7 +43,9 @@ from redis_cache import cache
 from utils.cost_tracker import CostTracker
 from utils.doc_parser import DocParseError, parse_financial_document
 from utils.invoice_generator import InvoiceGenerator
+from utils.country_data import resolve_country
 from utils.report_pdf import build_project_pdf, short_title
+from utils.trade_data import trade_findings
 from utils.telegram_text import esc, safe_send
 
 logging.basicConfig(
@@ -181,6 +183,8 @@ async def consultative_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         context.user_data["location"] = intake.location
     if intake.capital:
         context.user_data["capital"] = intake.capital
+    if intake.known_figures:
+        context.user_data["known_figures"] = intake.known_figures[:600]
 
     cache.set_session(update.effective_user.id, context.user_data)
 
@@ -192,7 +196,10 @@ async def consultative_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             "🏛 <b>نطاق جمع البيانات:</b>\n"
             f"• <b>المشروع:</b> {esc(d['project_idea'])}\n"
             f"• <b>الموقع الجغرافي:</b> {esc(d['location'])}\n"
-            f"• <b>رأس المال:</b> {esc(capital_disp)}\n\n"
+            f"• <b>رأس المال:</b> {esc(capital_disp)}\n"
+            + (f"• <b>أرقام مؤكدة منك:</b> {esc(d['known_figures'])}\n" if d.get("known_figures") else "")
+            + "\n"
+            "💡 إن كانت لديك أرقام مؤكدة (الطاقة، أسعار الخام، عروض أسعار المعدات) أضفها الآن لتُعتمد بثقة مرتفعة.\n"
             "هل نبدأ جمع البيانات الآن؟ (نعم / تعديل)",
             parse_mode="HTML"
         )
@@ -203,7 +210,11 @@ async def consultative_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
 
 async def new_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    if not is_yes(update.message.text):
+    text = (update.message.text or "").strip()
+    if not is_yes(text) and len(text) > 12:
+        # رسالة فيها تفاصيل أو أرقام جديدة: تُعالج مباشرة بدل طلب إعادة كتابتها
+        return await consultative_chat(update, context)
+    if not is_yes(text):
         await update.message.reply_text(
             "حسناً، تفضل بتوضيح التعديلات أو أي تفاصيل إضافية ترغب في تعديلها:",
             reply_markup=ReplyKeyboardRemove()
@@ -266,6 +277,17 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 except Exception as exc:
                     logger.exception("supplementary search error")
                     tracker.stage("planner", f"failed: {type(exc).__name__}")
+            # بيانات التجارة الرسمية (UN Comtrade) لرموز HS التي حددها المخطط
+            hs = [h for h in (plan.get("hs_codes") or []) if isinstance(h, str)]
+            if hs:
+                try:
+                    c = resolve_country(data["location"]) or {}
+                    trade = await asyncio.to_thread(trade_findings, hs, c.get("iso3"), c.get("name_ar", ""))
+                    market["findings"] = (market.get("findings") or []) + trade
+                    tracker.stage("trade", f"ok: {len(trade)} مقتطف Comtrade")
+                except Exception as exc:
+                    logger.exception("trade data error")
+                    tracker.stage("trade", f"failed: {type(exc).__name__}")
 
         # 2. استخراج الفرضيات من البحث وبيانات الدولة الرسمية (لا رقم بلا مصدر)
         overrides: Dict[str, Dict[str, Any]] = {}
@@ -278,6 +300,8 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 capex_usd,
                 market.get("findings") or [],
                 tracker,
+                None,
+                data.get("known_figures") or "",
             )
             tracker.stage("assumptions", f"ok: {len(overrides)} فرضية من البحث/البيانات الرسمية")
             data_notes.extend(notes)

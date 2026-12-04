@@ -68,6 +68,7 @@ PLANNER_PROMPT = """أنت قائد فريق جمع وترتيب بيانات ا
   "sector": "تصنيف القطاع بكلمات قليلة",
   "business_model": "جملة واحدة",
   "key_questions": {"market": ["..."], "technical": ["..."], "legal": ["..."], "hr": ["..."]},
+  "hs_codes": ["حتى 3 رموز HS من 6 أرقام للمنتج الرئيسي ومادته الخام إن كان سلعة مادية، مثل 151550 لزيت السمسم و120740 لبذوره؛ قائمة فارغة للخدمات"],
   "search_queries": ["حتى 6 استعلامات بحث دقيقة بالعربية أو الإنجليزية تسد فجوات البيانات"]
 }"""
 
@@ -111,6 +112,8 @@ def metrics_block(metrics: Dict[str, Any], scenarios: Dict[str, Dict[str, Any]],
         f"- EBITDA السنة 5: {_fmt_money(metrics.get('ebitda_y5'))}؛ هامش EBITDA في السنة 3: {_fmt_pct(metrics.get('ebitda_margin_y3'))}",
         f"- NPV شاملاً القيمة النهائية: {_fmt_money(metrics.get('npv_tv'))}؛ بدونها: {_fmt_money(metrics.get('npv_explicit'))}",
         f"- IRR المشروع: {_fmt_pct(metrics.get('irr_tv'))}؛ IRR حملة الأسهم: {_fmt_pct(metrics.get('irr_equity'))}؛ معدل الخصم: {_fmt_pct(wacc)}",
+        f"- حصة القيمة النهائية من NPV: {_fmt_pct(metrics.get('tv_share'))}"
+        + ("؛ تنبيه: NPV خلال 5 سنوات سالب، فالنتيجة الموجبة كلها من القيمة النهائية" if metrics.get("tv_dependent") else ""),
         f"- فترة الاسترداد: {'أكثر من 5 سنوات' if pb is None else f'{pb:.1f} سنة'}",
         f"- أدنى DSCR: {'غير متاح' if metrics.get('min_dscr') is None else f'{metrics['min_dscr']:.2f}x'}",
         f"- استغلال التعادل: {_fmt_pct(metrics.get('break_even_util'))}",
@@ -120,6 +123,17 @@ def metrics_block(metrics: Dict[str, Any], scenarios: Dict[str, Dict[str, Any]],
         sc = scenarios.get(name) or {}
         if sc:
             lines.append(f"- سيناريو {name}: NPV {_fmt_money(sc.get('npv_tv'))}، IRR {_fmt_pct(sc.get('irr_tv'))}")
+    annual = metrics.get("annual") or []
+    if annual:
+        u = metrics.get("units") or {}
+        lines.append(f"- الجدول السنوي لسيناريو الأساس (الكمية بوحدة {u.get('volume', '')}، والسعر {u.get('price', '')}):")
+        for r in annual:
+            lines.append(
+                f"  السنة {r['year']}: استغلال {r['util']:.0%}، كمية {r['volume']:,.0f}، سعر {r['price']:,.2f}، "
+                f"إيراد {r['revenue']:,.0f}، تكلفة متغيرة {r['var_cost']:,.0f}، ثابتة {r['fixed']:,.0f}، "
+                f"EBITDA {r['ebitda']:,.0f}، تدفق حر {r['fcf']:,.0f}"
+            )
+        lines.append("  استخدم هذه الكميات والأسعار كما هي ولا تستنتج غيرها من الإيراد.")
     if tornado:
         top = "، ".join(t["label"] for t in tornado[:3])
         lines.append(f"- أكثر المتغيرات تأثيراً على NPV (Tornado ±10%): {top}")
@@ -140,7 +154,8 @@ def recommend(metrics: Dict[str, Any], wacc: Optional[float], undocumented: int,
         verdict, code = "إيجابية مبدئياً", "GO"
         if dscr is not None and dscr < 1.2:
             verdict, code = "متباينة وتحتاج تحققاً", "CONDITIONAL"
-            reasons.append(f"أدنى تغطية لخدمة الدين {dscr:.2f}x أقل من 1.2x المعتادة لدى البنوك.")
+            reasons.append("التدفق النقدي لا يغطي خدمة الدين في سنة واحدة على الأقل (تغطية سالبة)." if dscr < 0 else
+                           f"أدنى تغطية لخدمة الدين {dscr:.2f}x أقل من 1.2x المعتادة لدى البنوك.")
         if coverage < 0.5:
             verdict, code = "متباينة وتحتاج تحققاً", "CONDITIONAL"
             reasons.append(f"نسبة الفرضيات الموثقة بمصدر {coverage:.0%} فقط؛ يلزم تحقق ميداني من البيانات.")

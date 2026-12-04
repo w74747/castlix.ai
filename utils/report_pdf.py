@@ -12,6 +12,7 @@ import html
 import io
 import re
 import unicodedata
+from urllib.parse import unquote
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -458,9 +459,18 @@ class TornadoChart(Flowable):
 _NUM = re.compile(r"^(\d{1,2})[.)]\s+(.*)$")
 
 
-def render_markdown(text: str, width: float) -> List[Flowable]:
+def _norm(t: str) -> str:
+    return re.sub(r"[\W_]+", "", t)
+
+
+def render_markdown(text: str, width: float, skip_title: str = "") -> List[Flowable]:
     out: List[Flowable] = []
     lines = clean(text).splitlines()
+    # الكاتب يكرر أحياناً عنوان الفصل في أول سطر؛ نحذفه
+    first = next((i for i, x in enumerate(lines) if x.strip()), None)
+    if skip_title and first is not None and lines[first].strip().startswith("#") \
+            and _norm(lines[first].lstrip("#").replace("**", "")) == _norm(skip_title):
+        lines = lines[first + 1:]
     i = 0
     while i < len(lines):
         line = lines[i].strip()
@@ -643,6 +653,34 @@ class _Doc(BaseDocTemplate):
 # ---------------------------------------------------------------------------
 # بناء التقرير
 # ---------------------------------------------------------------------------
+# البيان ← (ما يلزم جمعه، من أين)
+DATA_GAPS: Dict[str, Tuple[str, str]] = {
+    "capex": ("عروض أسعار مكتوبة للمعدات والتركيب والإنشاءات", "موردو المعدات والمقاولون المحليون"),
+    "price": ("أسعار شراء فعلية أو عروض شراء للمنتج", "المستوردون والموزعون في الأسواق المستهدفة"),
+    "var_cost": ("أسعار المواد الخام والتغليف والطاقة للوحدة", "الموردون المحليون وأسواق الجملة"),
+    "capacity": ("الطاقة الفعلية للخط المقترح بالوحدة المعتمدة", "مواصفات المورد الفنية"),
+    "fixed_opex": ("الرواتب والإيجار والصيانة والتأمين سنوياً", "سوق العمل المحلي ومكاتب العقار"),
+    "util_y1": ("حجم الطلب المؤكد في السنة الأولى", "خطابات نوايا أو عقود مبدئية مع المشترين"),
+    "nwc_pct": ("أشهر التخزين وشروط السداد للموردين والعملاء", "ممارسات السوق والموردين"),
+    "interest": ("سعر الفائدة وشروط التمويل المتاحة", "البنوك المحلية وجهات التمويل التنموي"),
+    "tax": ("الشريحة الضريبية والإعفاءات المنطبقة", "هيئة الضرائب أو جهة الاستثمار"),
+    "inflation": ("توقعات التضخم الرسمية", "البنك المركزي أو جهة الإحصاء"),
+    "wacc": ("تكلفة التمويل والعائد المطلوب للشركاء", "الشركاء والبنوك"),
+}
+
+
+def _cited_refs(draft, assumptions: List[Dict[str, Any]], market_summary: str) -> set:
+    """أرقام المصادر المستشهد بها فعلاً في النصوص والمخاطر والفرضيات."""
+    texts = [market_summary or ""] + [a.get("source", "") for a in assumptions]
+    if draft is not None:
+        texts += list((draft.sections or {}).values()) + [draft.executive or ""]
+    refs = {int(n) for t in texts for n in re.findall(r"\[(\d{1,3})\]", t or "")}
+    if draft is not None:
+        for r in draft.risks or []:
+            refs |= {int(x) for x in r.get("refs", []) if str(x).isdigit()}
+    return refs
+
+
 CHAPTER_DESC = {
     "exec": "أهم البيانات والمؤشرات في صفحة واحدة.",
     "overview": "تعريف المشروع ونموذج العمل والنطاق.",
@@ -761,7 +799,9 @@ def build_project_pdf(
             ["صافي القيمة الحالية خلال 5 سنوات فقط", _usd(metrics.get("npv_explicit"))],
             ["معدل العائد الداخلي شاملاً القيمة النهائية", _pct(metrics.get("irr_tv"))],
             ["معدل العائد الداخلي خلال 5 سنوات فقط", _pct(metrics.get("irr_explicit"))],
-            ["أدنى نسبة تغطية لخدمة الدين", "—" if metrics.get("min_dscr") is None else f"{metrics['min_dscr']:.2f}x"],
+            ["حصة القيمة النهائية من صافي القيمة الحالية", _pct(metrics.get("tv_share"))],
+            ["أدنى نسبة تغطية لخدمة الدين", "—" if metrics.get("min_dscr") is None
+             else _neg(f"{abs(metrics['min_dscr']):.2f}x", metrics["min_dscr"])],
             ["إيراد السنة الخامسة", _usd(metrics.get("revenue_y5"))],
         ], [2.2, 1.4], W, first_bold=True))
 
@@ -784,7 +824,7 @@ def build_project_pdf(
                 continue
             chapter(k, SECTIONS[k]["title"])
             if sections.get(k):
-                story += render_markdown(sections[k], W)
+                story += render_markdown(sections[k], W, skip_title=SECTIONS[k]["title"])
             else:
                 story += render_markdown(market_summary, W)
 
@@ -805,8 +845,36 @@ def build_project_pdf(
                 TornadoChart(tornado, metrics.get("npv_tv") or 0.0),
             ]))
             story.append(Spacer(1, 12))
+        annual = metrics.get("annual") or []
+        if annual:
+            u = metrics.get("units") or {}
+            story.append(RTLText("الجدول السنوي (سيناريو الأساس)", size=12.5, font=FONT_BOLD, color=HEAD, space_after=1))
+            story.append(RTLText(f"الكمية بوحدة {u.get('volume') or '—'}، والسعر {u.get('price') or '—'}. المبالغ بالدولار.",
+                                 size=9, color=MUTED, space_after=6))
+            head = ["البند"] + [f"السنة {r['year']}" for r in annual]
+            rows = [head]
+            for lab, key, f in (("الاستغلال", "util", lambda v: f"{v:.0%}"), ("الكمية", "volume", _money),
+                                ("السعر", "price", lambda v: f"{v:,.2f}"), ("الإيراد", "revenue", _money),
+                                ("التكلفة المتغيرة", "var_cost", _money), ("المصروفات الثابتة", "fixed", _money),
+                                ("EBITDA", "ebitda", _money), ("التدفق النقدي الحر", "fcf", _money),
+                                ("تغطية خدمة الدين", "dscr", lambda v: "—" if v is None else _neg(f"{abs(v):.2f}x", v))):
+                rows.append([lab] + [f(r.get(key)) if r.get(key) is not None or key == "dscr" else "—" for r in annual])
+            story += [rtl_table(rows, [1.6] + [1] * len(annual), W, size=8.5, first_bold=True), Spacer(1, 6)]
+            ts = metrics.get("tv_share")
+            if metrics.get("tv_dependent"):
+                story.append(callout("تنبيه", [RTLText(
+                    f"صافي القيمة الحالية خلال 5 سنوات سالب ({_usd(metrics.get('npv_explicit'))})، "
+                    "فالنتيجة الموجبة كلها تأتي من القيمة النهائية، أي من افتراض استمرار المشروع ونموه بعد السنة 5.",
+                    size=9.5, space_after=0)], W, bg=AMBER_PALE, accent=AMBER))
+                story.append(Spacer(1, 10))
+            elif ts is not None:
+                story.append(RTLText(
+                    f"القيمة النهائية (استمرار المشروع بعد السنة 5) تمثل {ts:.0%} من صافي القيمة الحالية، "
+                    f"وصافي القيمة الحالية خلال 5 سنوات فقط {_usd(metrics.get('npv_explicit'))}. "
+                    "كلما ارتفعت هذه النسبة زاد اعتماد النتيجة على افتراضات بعيدة المدى.",
+                    size=9.5, color=MUTED, space_after=10))
         if sections.get("financial"):
-            story += render_markdown(sections["financial"], W)
+            story += render_markdown(sections["financial"], W, skip_title=SECTIONS["financial"]["title"])
 
         # ---- المخاطر ----
         if "risks" in num:
@@ -828,11 +896,18 @@ def build_project_pdf(
                              "أعلى من معدل الخصم، وتغطية خدمة دين 1.2x أو أكثر، وتوثيق نصف الفرضيات على الأقل بمصادر. "
                              "وهي وصف للأرقام وليست توصية استثمارية.",
                              size=10, color=MUTED))
-        low = [a for a in assumptions if a.get("confidence") == "Low"]
-        if low:
-            story.append(RTLText("بيانات تحتاج تحققاً ميدانياً", size=12, font=FONT_BOLD, color=HEAD,
-                                 space_before=6, space_after=4))
-            story += [RTLText(a["label"], size=10, bullet=str(i), space_after=3) for i, a in enumerate(low, 1)]
+        gaps = [a for a in assumptions if a.get("confidence") in ("Low", "Medium") and a.get("key") in DATA_GAPS]
+        if gaps:
+            story.append(RTLText("البيانات المطلوب جمعها ميدانياً", size=12.5, font=FONT_BOLD, color=HEAD,
+                                 space_before=8, space_after=2))
+            story.append(RTLText("أهم الأرقام التي بُنيت على تقدير أو مصدر غير رسمي، وما يلزم لتأكيدها. "
+                                 "أرسل أي رقم مؤكد في المحادثة ليُعتمد بثقة مرتفعة في الإصدار التالي.",
+                                 size=9.5, color=MUTED, space_after=6))
+            gaps.sort(key=lambda a: (a.get("confidence") != "Low", list(DATA_GAPS).index(a["key"])))
+            story.append(rtl_table([["البيان", "القيمة الحالية", "الثقة", "ما يلزم جمعه", "من أين"]] + [
+                [a["label"], _val(a, "base") + (f" {a['unit']}" if a.get("unit") and "USD" not in a["unit"] and a["unit"] != "%" else ""),
+                 CONF_AR.get(a["confidence"], a["confidence"]), DATA_GAPS[a["key"]][0], DATA_GAPS[a["key"]][1]]
+                for a in gaps], [2, 1.2, 1.0, 2.6, 2.2], W, size=8.5))
 
         # ---- الملاحق ----
         chapter("appx", "الملاحق")
@@ -844,12 +919,17 @@ def build_project_pdf(
             ], [0.95, 2, 0.9, 0.9, 0.9, 0.9, 0.8, 2.1], W, size=7.5))
         story += [Spacer(1, 14), CondPageBreak(80),
                   RTLText("ملحق ب: المصادر", size=12.5, font=FONT_BOLD, color=HEAD, space_after=4)]
+        cited = _cited_refs(draft, assumptions, market_summary)
+        shown = [(i, f) for i, f in enumerate(findings, 1) if not cited or i in cited]
+        if findings and cited and len(shown) < len(findings):
+            story.append(RTLText(f"تُعرض المصادر المستشهد بها فقط ({len(shown)} من {len(findings)} مصدراً جُمعت).",
+                                 size=9, color=MUTED, space_after=4))
         if findings:
-            for i, f in enumerate(findings, 1):
+            for i, f in shown:
                 tag = "رسمي  ·  " if f.get("official") else ""
                 story.append(RTLText(f"[{i}]  {tag}{fix_mojibake(f.get('title', ''))}", size=9, font=FONT_MED,
                                      color=HEAD, space_after=0))
-                story.append(RTLText(f.get("url", ""), size=7.5, color=MUTED, space_after=5, align="left"))
+                story.append(RTLText(unquote(f.get("url", "")), size=7.5, color=MUTED, space_after=5, align="left"))
         else:
             story.append(RTLText("لم تُجمع مصادر بحث في هذا الملف.", size=10, color=MUTED))
         story += [Spacer(1, 14), CondPageBreak(80),

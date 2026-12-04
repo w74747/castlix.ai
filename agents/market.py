@@ -4,6 +4,7 @@ agents/market.py — وكيل أبحاث السوق لمشروع جديد (مس�
 يعتمد على Tavily API للبحث الحي و LLM Gateway لصياغة التقرير التسويقي المنظم.
 """
 import logging
+import os
 from typing import Any, Dict, List, Optional
 
 import config
@@ -89,9 +90,13 @@ class MarketResearchAgent:
                 tracker.add_tavily(credits=credits_spent, calls=1)
 
             results = []
+            min_score = float(os.getenv("MARKET_MIN_SCORE", "0.3"))
             for r in res.get("results", []):
                 content = (r.get("content") or "").strip()
                 url = (r.get("url") or "").strip()
+                score = r.get("score")
+                if isinstance(score, (int, float)) and score < min_score:
+                    continue  # نتيجة ضعيفة الصلة بالاستعلام (مثل تقارير سلع أخرى)
                 if content and url:
                     results.append({"url": url, "title": fix_mojibake((r.get("title") or url).strip()), "content": content[:1500]})
             return {"results": results}

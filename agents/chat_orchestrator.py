@@ -18,6 +18,7 @@ class ProjectIntake(BaseModel):
     project_idea: Optional[str] = Field(None, description="طبيعة ونشاط المشروع")
     location: Optional[str] = Field(None, description="الدولة والمدينة")
     capital: Optional[str] = Field(None, description="الميزانية أو تقدير آلي")
+    known_figures: Optional[str] = Field(None, description="أرقام تشغيلية ذكرها العميل بوحداتها")
     conversational_reply: str = Field(description="الرد الموجه للمستخدم")
 
 
@@ -29,6 +30,7 @@ SYSTEM_PROMPT = """أنت محلل بيانات سوق في منصة Castlix (ا
    - فكرة المشروع (project_idea)
    - الموقع أو الدولة (location)
    - رأس المال (capital) -> إذا ذكر العميل أنه غير محدد أو لا توجد ميزانية، سجله: "تقدير آلي حسب معايير السوق".
+   - الأرقام التشغيلية التي يذكرها العميل (known_figures) كنص مختصر بوحداتها، مثل: "الطاقة 20 طن بذور يومياً؛ سعر البذور 900 دولار/طن؛ عرض سعر المعدات 1.2 مليون دولار". لا تخترع أرقاماً؛ اتركه null إن لم يذكر شيئاً.
 3. إذا اجتمعت لديك الفكرة والموقع (مثل: استخلاص زيت السمسم، والدولة تشاد):
    - اعتبر المتطلبات جاهزة (`is_ready_for_pipeline: true`).
    - اكتب في `conversational_reply` رداً مختصراً يؤكد استيعابك للمشروع ويسأله تأكيد بدء جمع البيانات.
@@ -39,6 +41,7 @@ SYSTEM_PROMPT = """أنت محلل بيانات سوق في منصة Castlix (ا
   "project_idea": string or null,
   "location": string or null,
   "capital": string or null,
+  "known_figures": string or null,
   "conversational_reply": string
 }
 """
@@ -78,6 +81,7 @@ class ChatOrchestrator:
             idea = data.get("project_idea") or state.get("project_idea")
             loc = data.get("location") or state.get("location")
             cap = data.get("capital") or state.get("capital")
+            figs = "؛ ".join(x for x in (state.get("known_figures"), data.get("known_figures")) if x)
             
             # إذا توفرت الفكرة والموقع، يعتبر جاهزاً حتى لو نسيه النموذج
             ready = bool(idea and loc)
@@ -87,6 +91,7 @@ class ChatOrchestrator:
                 project_idea=idea,
                 location=loc,
                 capital=cap or "تقدير آلي حسب معايير السوق",
+                known_figures=figs or None,
                 conversational_reply=data.get("conversational_reply") or "ممتاز، استوعبت الفكرة والموقع. هل نبدأ جمع البيانات؟"
             )
 
