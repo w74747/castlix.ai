@@ -75,3 +75,20 @@ def test_no_feasibility_or_confidential_wording():
         strings = re.findall(r'"([^"\n]*)"', text)
         visible = [x for x in strings if re.search(r"دراسة جدوى|سري|Advisory|استشار", x)]
         assert all("ليس" in x or "ليست" in x for x in visible), visible
+
+
+def test_sources_are_page_footnotes_with_links():
+    """المصادر تظهر في تذييل الصفحة التي استُخدمت فيها وروابطها قابلة للنقر، ولا يوجد ملحق مصادر مكدّس."""
+    findings = [{"url": "https://ncsi.gov.om/a", "title": "NCSI", "official": True},
+                {"url": "https://data.worldbank.org/b", "title": "World Bank", "official": True}]
+    raw = build_project_pdf(PROJECT, "سلطنة عُمان", "تقدير آلي", _draft(), findings=findings)
+    pdf = _pages(raw)
+    uris = {}
+    for i, p in enumerate(pdf.pages):
+        for a in p.get("/Annots") or []:
+            act = a.get_object().get("/A") or {}
+            if act.get("/URI"):
+                uris.setdefault(act["/URI"], set()).add(i)
+    assert "https://ncsi.gov.om/a" in uris                       # [1] مستشهد به ⇐ رابط في الصفحة
+    assert "https://data.worldbank.org/b" not in uris            # [2] غير مستشهد به ⇐ لا يظهر
+    assert 0 not in uris["https://ncsi.gov.om/a"]                 # الغلاف بلا تذييل مصادر
