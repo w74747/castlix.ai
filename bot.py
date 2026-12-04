@@ -40,6 +40,7 @@ from agents.presentation import PresentationAgent
 from agents.study_team import StudyTeam, recommend
 from database import Project, InvoiceRecord, SessionLocal, init_db
 from redis_cache import cache
+from utils.client_files import SUPPORTED_HINT, add_client_doc, client_findings, extract_client_file
 from utils.cost_tracker import CostTracker
 from utils.doc_parser import DocParseError, parse_financial_document
 from utils.invoice_generator import InvoiceGenerator
@@ -71,11 +72,13 @@ PIPELINE_LOCK_SECONDS = 1800
     EXISTING_DOCS,
     EXISTING_CONFIRM,
     INVOICE_DETAILS,
-) = range(9)
+    UPDATE_CONFIRM,
+) = range(10)
 
 # حماية مشددة: النظام يفشل مغلقاً تلقائياً
 AUTH = filters.User(user_id=list(config.ALLOWED_USER_IDS))
 TEXT = filters.TEXT & ~filters.COMMAND & AUTH
+UPLOAD = (filters.Document.ALL | filters.PHOTO) & AUTH
 YES = ("نعم", "yes", "y", "ok", "تأكيد", "ابدأ", "توكل على الله", "تمام")
 
 DOCS: Dict[int, str] = {}
@@ -117,7 +120,10 @@ async def whoami(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    last = context.user_data.get("last_project")   # آخر مشروع صدر ملفه: يبقى لاستقبال ملفات إضافية لاحقاً
     context.user_data.clear()
+    if last:
+        context.user_data["last_project"] = last
     keyboard = [
         ["1️⃣ جمع بيانات مشروع جديد", "2️⃣ جمع بيانات شركة قائمة"],
         ["📄 طلب عرض سعر / فاتورة"]
@@ -138,7 +144,8 @@ async def choose_track(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
         await update.message.reply_text(
             "🚀 <b>جمع بيانات مشروع جديد</b>\n\n"
             "يرجى تزويدي بفكرة المشروع، والنطاق الجغرافي المستهدف، "
-            "ورأس المال المبدئي إن وُجد (أو اطلب تقديره آلياً من بيانات السوق).\n\n"
+            "ورأس المال المبدئي إن وُجد (أو اطلب تقديره آلياً من بيانات السوق).\n"
+            f"📎 إن كانت لديك ملفات عن المشروع ({SUPPORTED_HINT}) أرسلها في أي وقت قبل البدء لتُعتمد مصدراً للمعلومات.\n\n"
             "👈 <i>ما هو المشروع؟</i>",
             reply_markup=ReplyKeyboardRemove(),
             parse_mode="HTML"
@@ -198,8 +205,9 @@ async def consultative_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) 
             f"• <b>الموقع الجغرافي:</b> {esc(d['location'])}\n"
             f"• <b>رأس المال:</b> {esc(capital_disp)}\n"
             + (f"• <b>أرقام مؤكدة منك:</b> {esc(d['known_figures'])}\n" if d.get("known_figures") else "")
+            + (f"• <b>ملفاتك المرفقة:</b> {esc('، '.join(x['name'] for x in d['client_docs']))}\n" if d.get("client_docs") else "")
             + "\n"
-            "💡 إن كانت لديك أرقام مؤكدة (الطاقة، أسعار الخام، عروض أسعار المعدات) أضفها الآن لتُعتمد بثقة مرتفعة.\n"
+            "💡 إن كانت لديك أرقام مؤكدة (الطاقة، أسعار الخام، عروض أسعار المعدات) أضفها الآن أو أرسل ملفاتها لتُعتمد بثقة مرتفعة.\n"
             "هل نبدأ جمع البيانات الآن؟ (نعم / تعديل)",
             parse_mode="HTML"
         )
@@ -228,8 +236,105 @@ async def new_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
         return ConversationHandler.END
 
     await update.message.reply_text("⏳ بدأ Castlix جمع البيانات وترتيبها. ستصلك الملفات فور جاهزيتها.")
-    data = dict(context.user_data)
+    data = {k: v for k, v in context.user_data.items() if k not in ("last_project", "pending_update")}
+    context.user_data["last_project"] = data
     context.application.create_task(run_new_project(context.application, update.effective_chat.id, uid, data))
+    return ConversationHandler.END
+
+
+# -----------------------------------------------------------------------------
+# ملفات العميل: تُرفع أثناء وصف المشروع، أو بعد صدور الملف لإصدار نسخة محدّثة
+# -----------------------------------------------------------------------------
+async def _read_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """يقرأ الملف أو الصورة المرسلة ويعيد (الاسم، النص) أو None بعد إبلاغ المستخدم بالسبب."""
+    msg = update.message
+    if msg.photo:
+        item, name = msg.photo[-1], f"صورة_{msg.message_id}.jpg"
+    else:
+        item, name = msg.document, msg.document.file_name or "ملف"
+    if (item.file_size or 0) > config.MAX_UPLOAD_MB * 1024 * 1024:
+        await msg.reply_text(f"⚠️ حجم الملف يتجاوز الحد المسموح به ({config.MAX_UPLOAD_MB:g} ميغابايت).")
+        return None
+    await msg.reply_text(f"⏳ جاري قراءة «{name}»...")
+    tracker = CostTracker("CLIENT_FILE", update.effective_user.id)
+    try:
+        tg_file = await context.bot.get_file(item.file_id)
+        raw = bytes(await tg_file.download_as_bytearray())
+        text, pages = await extract_client_file(raw, name, tracker)
+        tracker.add_llama_pages(pages if name.lower().endswith(".pdf") and config.LLAMA_CLOUD_API_KEY else 0)
+    except DocParseError as exc:
+        await msg.reply_text(f"⚠️ {esc(exc)}", parse_mode="HTML")
+        return None
+    except Exception:
+        logger.exception("client file error")
+        await msg.reply_text("⚠️ تعذّرت قراءة الملف. جرّب إرساله بصيغة PDF أو Word.")
+        return None
+    finally:
+        await finish_tracker(context.application, tracker)
+    await msg.reply_text(
+        f"✅ أضفت «{esc(name)}» إلى معلومات المشروع ({pages} صفحة/ورقة، {len(text):,} حرف). "
+        "ستُعتمد بياناته بثقة مرتفعة ويُستشهد بها في الملف باسم «ملف العميل».",
+        parse_mode="HTML",
+    )
+    return name, text
+
+
+async def new_upload_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    got = await _read_upload(update, context)
+    if got:
+        context.user_data["client_docs"] = add_client_doc(context.user_data.get("client_docs"), *got)
+        cache.set_session(update.effective_user.id, context.user_data)
+        if not context.user_data.get("project_idea"):
+            await update.message.reply_text("👈 صف لي الآن فكرة المشروع وموقعه، أو أرسل ملفات أخرى.")
+    return NEW_CONSULTATIVE_CHAT
+
+
+async def new_upload_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    got = await _read_upload(update, context)
+    if got:
+        context.user_data["client_docs"] = add_client_doc(context.user_data.get("client_docs"), *got)
+        cache.set_session(update.effective_user.id, context.user_data)
+    await update.message.reply_text("هل نبدأ جمع البيانات الآن؟ (نعم / تعديل)")
+    return NEW_CONFIRM
+
+
+async def after_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """ملف يصل بعد صدور ملف البيانات: يُضاف لآخر مشروع ويُعرض إصدار نسخة محدّثة."""
+    base = context.user_data.get("pending_update") or context.user_data.get("last_project")
+    if not base:
+        await update.message.reply_text(
+            "لا يوجد مشروع سابق أضيف إليه هذا الملف. أرسل /start واختر «جمع بيانات مشروع جديد»، "
+            "ثم أرسل الملف أثناء وصف المشروع."
+        )
+        return ConversationHandler.END
+    got = await _read_upload(update, context)
+    if not got:
+        return UPDATE_CONFIRM if context.user_data.get("pending_update") else ConversationHandler.END
+    pending = dict(base)
+    pending["client_docs"] = add_client_doc(base.get("client_docs"), *got)
+    context.user_data["pending_update"] = pending
+    title = short_title(pending.get("project_idea", ""))
+    await update.message.reply_text(
+        f"📘 هل أعيد إصدار ملف <b>{esc(title)}</b> محدّثاً بمعلومات الملفات المرفقة؟ (نعم / لا)\n"
+        "يمكنك إرسال ملفات أخرى قبل الموافقة. إعادة الإصدار تعيد جمع البيانات كاملة وتستغرق عدة دقائق.",
+        parse_mode="HTML",
+    )
+    return UPDATE_CONFIRM
+
+
+async def update_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    pending = context.user_data.pop("pending_update", None)
+    if not pending or not is_yes(update.message.text):
+        await update.message.reply_text("حسناً، لم أُعد إصدار الملف. الملفات التي أرسلتها لم تُحفظ.")
+        return ConversationHandler.END
+    uid = update.effective_user.id
+    if not cache.acquire_lock(uid, timeout_seconds=PIPELINE_LOCK_SECONDS):
+        context.user_data["pending_update"] = pending
+        await update.message.reply_text("⏳ لديك طلب جمع بيانات قيد المعالجة بالفعل. أعد المحاولة بعد اكتماله.")
+        return UPDATE_CONFIRM
+    context.user_data["last_project"] = pending
+    await update.message.reply_text("⏳ بدأت إعادة جمع البيانات مع ملفاتك. ستصلك النسخة المحدّثة فور جاهزيتها.")
+    context.application.create_task(run_new_project(context.application, update.effective_chat.id, uid, pending))
     return ConversationHandler.END
 
 
@@ -288,6 +393,14 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 except Exception as exc:
                     logger.exception("trade data error")
                     tracker.stage("trade", f"failed: {type(exc).__name__}")
+
+        # 1-ج. ملفات العميل: مقتطفات قابلة للاستشهاد («ملف العميل») تُضاف بعد نتائج البحث
+        cdocs = data.get("client_docs") or []
+        if cdocs:
+            cf = client_findings(cdocs)
+            market["findings"] = (market.get("findings") or []) + cf
+            tracker.stage("client_files", f"ok: {len(cdocs)} ملف، {len(cf)} مقتطف")
+            data_notes.append("اعتُمدت ملفات العميل مصدراً للمعلومات: " + "، ".join(d["name"] for d in cdocs) + ".")
 
         # 2. استخراج الفرضيات من البحث وبيانات الدولة الرسمية (لا رقم بلا مصدر)
         overrides: Dict[str, Dict[str, Any]] = {}
@@ -424,7 +537,8 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 if db:
                     db.close()
 
-        await safe_send(bot, chat_id, f"✅ اكتمل جمع بيانات: <b>{esc(title)}</b>")
+        await safe_send(bot, chat_id, f"✅ اكتمل جمع بيانات: <b>{esc(title)}</b>\n"
+                        "📎 إن كانت لديك ملفات إضافية عن المشروع فأرسلها هنا، وسأصدر نسخة محدّثة من الملف.")
     finally:
         cache.release_lock(user_id)
         await finish_tracker(app, tracker)
@@ -642,18 +756,20 @@ def build_application() -> Application:
     conv = ConversationHandler(
         entry_points=[
             CommandHandler("start", start, filters=AUTH),
-            CommandHandler("invoice", start_invoice_flow, filters=AUTH)
+            CommandHandler("invoice", start_invoice_flow, filters=AUTH),
+            MessageHandler(UPLOAD, after_upload),
         ],
         states={
             CHOOSE_TRACK: [MessageHandler(TEXT, choose_track)],
-            NEW_CONSULTATIVE_CHAT: [MessageHandler(TEXT, consultative_chat)],
-            NEW_CONFIRM: [MessageHandler(TEXT, new_confirm)],
+            NEW_CONSULTATIVE_CHAT: [MessageHandler(UPLOAD, new_upload_chat), MessageHandler(TEXT, consultative_chat)],
+            NEW_CONFIRM: [MessageHandler(UPLOAD, new_upload_confirm), MessageHandler(TEXT, new_confirm)],
             EXISTING_COMPANY_NAME: [MessageHandler(TEXT, existing_company_name)],
             EXISTING_SECTOR: [MessageHandler(TEXT, existing_sector)],
             EXISTING_CHALLENGE: [MessageHandler(TEXT, existing_challenge)],
             EXISTING_DOCS: [MessageHandler(filters.Document.ALL & AUTH, existing_docs), MessageHandler(TEXT, existing_docs)],
             EXISTING_CONFIRM: [MessageHandler(TEXT, existing_confirm)],
             INVOICE_DETAILS: [MessageHandler(TEXT, handle_invoice_details)],
+            UPDATE_CONFIRM: [MessageHandler(UPLOAD, after_upload), MessageHandler(TEXT, update_confirm)],
         },
         fallbacks=[CommandHandler("cancel", cancel, filters=AUTH), CommandHandler("start", start, filters=AUTH)],
         conversation_timeout=3600,
