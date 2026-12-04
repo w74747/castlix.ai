@@ -58,7 +58,7 @@ def test_full_pipeline_with_fake_market(env, monkeypatch):
     )
 
     names = [d["document"].name for d in sent["docs"]]
-    assert names == ["Castlix_Financial_Model.xlsx", "Castlix_Feasibility_Study.pdf"]   # الإكسيل ثم الدراسة PDF
+    assert names == ["Castlix_Financial_Data.xlsx", "Castlix_Project_Data.pdf"]   # الإكسيل ثم الدراسة PDF
     assert all(len(d["caption"]) < 200 for d in sent["docs"])    # التسمية اسم المشروع فقط، لا تفاصيل
     assert cache.acquire_lock(7)                                 # القفل حُرر للمستخدم
     cache.release_lock(7)

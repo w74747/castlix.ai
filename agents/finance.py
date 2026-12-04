@@ -235,7 +235,7 @@ def _sheet_assumptions(wb: Workbook, items: List[Assumption], project: str) -> N
     ws = wb.active
     ws.title = "Assumptions"
     ws.sheet_view.rightToLeft = True
-    ws["A1"].value = "CASTLIX ADVISORY | سجل الفرضيات ومحرك السيناريوهات"
+    ws["A1"].value = "CASTLIX | سجل الفرضيات ومحرك السيناريوهات"
     ws["A1"].font = F_TITLE
     ws["A2"].value = f"المشروع: {project}"
     ws["A2"].font = F_NOTE
@@ -425,7 +425,7 @@ def _sheet_summary(wb: Workbook, project: str, location: str, capital_note: str)
     ws = wb.create_sheet("Summary", 0)
     ws.sheet_view.rightToLeft = True
     last = YEAR_COLS[-1]
-    ws["A1"].value = "CASTLIX ADVISORY | الملخص التنفيذي للنموذج المالي"
+    ws["A1"].value = "CASTLIX | ملخص البيانات المالية المبدئية"
     ws["A1"].font = F_TITLE
     ws["A2"].value = f"المشروع: {project}  |  الموقع: {location}"
     ws["A2"].font = F_NOTE
@@ -475,7 +475,7 @@ def _sheet_summary(wb: Workbook, project: str, location: str, capital_note: str)
         "• تدفقات سنوية؛ الإنفاق الرأسمالي كله في السنة 0؛ لا فترة سماح ولا ترحيل خسائر ضريبية.",
         "• القيمة النهائية بطريقة Gordon وتشكّل غالباً نسبة كبيرة من NPV — اقرأ NPV بدونها أيضاً.",
         "• ورقة Sensitivity قيم ثابتة محسوبة بنسخة بايثون مطابقة؛ لا تتحدث عند تعديل الفرضيات يدوياً.",
-        "• هذا النموذج أداة تحليل أولية ولا يُعدّ استشارة مالية أو قانونية أو ضريبية.",
+        "• هذا النموذج أداة تحليل أولية ولا يُعدّ دراسة جدوى ولا استشارة مالية أو قانونية أو ضريبية.",
     ]
     for i, n in enumerate(notes, start=22):
         ws[f"A{i}"].value = n

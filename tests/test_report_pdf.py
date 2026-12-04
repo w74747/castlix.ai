@@ -5,7 +5,7 @@ from pypdf import PdfReader
 
 from agents.finance import FinancialModelingAgent
 from agents.study_team import StudyDraft
-from utils.report_pdf import _money, _pct, build_feasibility_pdf, short_title
+from utils.report_pdf import _money, _pct, build_project_pdf, short_title
 from utils.text_fix import fix_mojibake
 
 PROJECT = ("منصة طلب أونلاين وسيطة (Marketplace) تربط المتاجر بشركات التوصيل (3PL). مصادر الإيرادات: "
@@ -31,7 +31,7 @@ def _pages(raw: bytes) -> PdfReader:
 
 def test_pdf_with_team_draft():
     fin = FinancialModelingAgent().generate_financial_model(PROJECT, "سلطنة عُمان", "تقدير آلي")
-    raw = build_feasibility_pdf(PROJECT, "سلطنة عُمان", "تقدير آلي", _draft(), fin.metrics, fin.scenarios,
+    raw = build_project_pdf(PROJECT, "سلطنة عُمان", "تقدير آلي", _draft(), fin.metrics, fin.scenarios,
                                 fin.tornado, fin.assumptions,
                                 [{"url": "https://ncsi.gov.om", "title": "NCSI", "official": True}],
                                 notes=["رأس المال تقديري."])
@@ -44,7 +44,7 @@ def test_pdf_with_team_draft():
 
 def test_pdf_without_llm_uses_market_summary():
     fin = FinancialModelingAgent().generate_financial_model("مصنع", "صحار", "1 مليون دولار")
-    raw = build_feasibility_pdf("مصنع", "صحار", "1 مليون دولار", None, fin.metrics, fin.scenarios, fin.tornado,
+    raw = build_project_pdf("مصنع", "صحار", "1 مليون دولار", None, fin.metrics, fin.scenarios, fin.tornado,
                                 fin.assumptions, [], market_summary="<b>ملخص</b> السوق",
                                 recommendation={"verdict": "غير مجدٍ", "code": "NO_GO"})
     assert len(_pages(raw).pages) >= 6
@@ -58,3 +58,20 @@ def test_helpers():
                      for b in "Top “3PL” Company".encode())
     assert fix_mojibake(broken) == "Top “3PL” Company"
     assert fix_mojibake("نص عادي") == "نص عادي"
+
+
+def test_no_feasibility_or_confidential_wording():
+    """الملف والبوت لا يصفان المخرجات بأنها دراسة جدوى ولا يحملان صيغة سرية أو استشارية."""
+    import pathlib
+    import re
+    import config_branding as brand
+    from agents.study_team import recommend
+    for code_v in ({"npv_tv": -1}, {"npv_tv": 5, "irr_tv": 0.3, "min_dscr": 2}):
+        assert "مجد" not in recommend(code_v, 0.1, 0, 18)["verdict"]
+    assert "Advisory" not in brand.COMPANY_NAME_AR + brand.COMPANY_NAME_EN
+    root = pathlib.Path(__file__).resolve().parent.parent
+    for rel in ("bot.py", "utils/report_pdf.py"):
+        text = (root / rel).read_text(encoding="utf-8")
+        strings = re.findall(r'"([^"\n]*)"', text)
+        visible = [x for x in strings if re.search(r"دراسة جدوى|سري|Advisory|استشار", x)]
+        assert all("ليس" in x or "ليست" in x for x in visible), visible

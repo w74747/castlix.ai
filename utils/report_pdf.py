@@ -1,5 +1,5 @@
 """
-report_pdf.py — يبني تقرير دراسة الجدوى كملف PDF عربي أنيق بخلفية بيضاء وألوان فاتحة.
+report_pdf.py — يبني ملف بيانات المشروع المبدئية كملف PDF عربي أنيق بخلفية بيضاء وألوان فاتحة.
 
 الاتجاه من اليمين لليسار يُعالَج يدوياً: نلفّ السطور على النص المنطقي، ثم نرتّب كل سطر بصرياً
 (تشكيل الحروف عبر arabic_reshaper وخوارزمية الاتجاه عبر python-bidi). الخط Tajawal مضمّن في الملف
@@ -548,8 +548,8 @@ MARGIN_X, MARGIN_TOP, MARGIN_BOTTOM = 50, 54, 58
 class _Doc(BaseDocTemplate):
     def __init__(self, buf, meta: Dict[str, Any]):
         super().__init__(buf, pagesize=A4, leftMargin=MARGIN_X, rightMargin=MARGIN_X, topMargin=MARGIN_TOP,
-                         bottomMargin=MARGIN_BOTTOM, title=meta["title"], author="Castlix Advisory",
-                         subject="دراسة جدوى اقتصادية", creator="Castlix Advisory")
+                         bottomMargin=MARGIN_BOTTOM, title=meta["title"], author="Castlix",
+                         subject="بيانات مشروع مبدئية", creator="Castlix")
         self.meta = meta
         frame = Frame(MARGIN_X, MARGIN_BOTTOM, PAGE_W - 2 * MARGIN_X, PAGE_H - MARGIN_TOP - MARGIN_BOTTOM, id="body",
                       leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
@@ -567,7 +567,7 @@ class _Doc(BaseDocTemplate):
         c.setFillColor(HEAD)
         c.drawRightString(right, y, "Castlix")
         w = pdfmetrics.stringWidth("Castlix", FONT_BOLD, 8.5) + 6
-        draw_rtl(c, f"سري  ·  {self.meta['short']}  ·  {self.meta['date']}", right - w, y, FONT, 7.5, MUTED)
+        draw_rtl(c, f"{self.meta['short']}  ·  {self.meta['date']}", right - w, y, FONT, 7.5, MUTED)
         c.setFont(FONT, 8)
         c.setFillColor(MUTED)
         c.drawString(MARGIN_X, y, str(c.getPageNumber() - 1))
@@ -590,11 +590,11 @@ class _Doc(BaseDocTemplate):
         right = PAGE_W - MARGIN_X
         c.setFont(FONT_BOLD, 20)
         c.setFillColor(HEAD)
-        c.drawRightString(right, PAGE_H - 100, "Castlix Advisory")
-        draw_rtl(c, "القلعة الرقمية للاستشارات  ·  ذكاء استثماري موثوق", right, PAGE_H - 118, FONT, 9, GOLD)
+        c.drawRightString(right, PAGE_H - 100, "Castlix")
+        draw_rtl(c, "القلعة الرقمية  ·  جمع معلومات وبيانات السوق", right, PAGE_H - 118, FONT, 9, GOLD)
 
         # وسم الوثيقة
-        tag = "دراسة جدوى اقتصادية  ·  سري"
+        tag = "بيانات اقتصادية"
         tw = pdfmetrics.stringWidth(_shape(tag), FONT_BOLD, 8.5) + 22
         top = PAGE_H * 0.55
         c.setStrokeColor(GOLD)
@@ -609,7 +609,7 @@ class _Doc(BaseDocTemplate):
             y -= 38
             _draw_line(c, line, right, y)
         y -= 28
-        draw_rtl(c, "دراسة جدوى ونموذج مالي متكامل", right, y, FONT_MED, 15, GOLD)
+        draw_rtl(c, "بيانات مشروع مبدئية", right, y, FONT_MED, 15, GOLD)
         y -= 26
         desc = clean(m["project"])
         if len(desc) > 420:
@@ -623,13 +623,13 @@ class _Doc(BaseDocTemplate):
         c.setStrokeColor(GOLD_LINE)
         c.line(MARGIN_X, y + 34, PAGE_W - MARGIN_X, y + 34)
         cols = [("الموقع", m["location"]), ("رأس المال", m["capital"]), ("تاريخ الإصدار", m["date"]),
-                ("التوصية", m["verdict"])]
+                ("قراءة المؤشرات", m["verdict"])]
         cw = (PAGE_W - 2 * MARGIN_X) / len(cols)
         for i, (lab, val) in enumerate(cols):
             x = right - i * cw
             draw_rtl(c, lab, x, y + 16, FONT_BOLD, 7.5, GOLD)
-            vc = VERDICT_COLORS.get(m["code"], (HEAD, None))[0] if lab == "التوصية" else HEAD
-            txt = val if len(val) <= 24 else val[:23] + "…"
+            vc = VERDICT_COLORS.get(m["code"], (HEAD, None))[0] if lab == "قراءة المؤشرات" else HEAD
+            txt = val if len(val) <= 30 else val[:29] + "…"
             draw_rtl(c, txt, x, y, FONT_BOLD, 10, vc)
 
         # إخلاء المسؤولية
@@ -644,7 +644,7 @@ class _Doc(BaseDocTemplate):
 # بناء التقرير
 # ---------------------------------------------------------------------------
 CHAPTER_DESC = {
-    "exec": "التوصية وأهم المؤشرات وأسبابها في صفحة واحدة.",
+    "exec": "أهم البيانات والمؤشرات في صفحة واحدة.",
     "overview": "تعريف المشروع ونموذج العمل والنطاق.",
     "market": "حجم السوق والمنافسون والأسعار وفرص الدخول.",
     "technical": "المتطلبات الفنية والتشغيلية والموقع.",
@@ -652,12 +652,12 @@ CHAPTER_DESC = {
     "hr": "الهيكل التنظيمي والكوادر وتكاليفها.",
     "financial": "السيناريوهات والحساسية ومؤشرات الربحية.",
     "risks": "أهم المخاطر واحتمالها وأثرها وخطط التخفيف.",
-    "reco": "القرار المقترح والشروط والخطوات التالية.",
+    "reco": "قراءة المؤشرات والبيانات المطلوب استكمالها.",
     "appx": "سجل الفرضيات ومصادرها، والمراجع، وتقرير التدقيق.",
 }
 
 
-def build_feasibility_pdf(
+def build_project_pdf(
     project: str,
     location: str,
     capital: str,
@@ -685,18 +685,18 @@ def build_feasibility_pdf(
         "capital": clean(capital) or "تقدير آلي", "date": ar_date(),
         "verdict": reco["verdict"], "code": code, "title": "",
     }
-    meta["title"] = f"دراسة جدوى — {meta['short']}"
+    meta["title"] = f"بيانات مشروع — {meta['short']}"
     W = PAGE_W - 2 * MARGIN_X
 
     # الفصول المتاحة فعلاً (لا نعرض فصلاً فارغاً)
-    chapters: List[Tuple[str, str]] = [("exec", "الملخص التنفيذي"), ("overview", "نظرة عامة على المشروع")]
+    chapters: List[Tuple[str, str]] = [("exec", "ملخص البيانات"), ("overview", "نظرة عامة على المشروع")]
     for k in ("market", "technical", "legal", "hr"):
         if sections.get(k) or (k == "market" and market_summary):
             chapters.append((k, SECTIONS[k]["title"]))
     chapters.append(("financial", SECTIONS["financial"]["title"]))
     if draft is not None:
         chapters.append(("risks", "المخاطر وخطط التخفيف"))
-    chapters += [("reco", "التوصية والخطوات التالية"), ("appx", "الملاحق")]
+    chapters += [("reco", "قراءة المؤشرات والخطوات التالية"), ("appx", "الملاحق")]
 
     def build(pages: Dict[str, int]) -> bytes:
         story: List[Flowable] = [NextPageTemplate("body"), PageBreak()]
@@ -717,9 +717,9 @@ def build_feasibility_pdf(
 
         # ---- المحتويات ----
         story.append(label("المحتويات"))
-        story.append(RTLText("ما الذي تحتويه هذه الدراسة", size=19, font=FONT_BOLD, color=HEAD, leading=28,
+        story.append(RTLText("ما الذي يحتويه هذا الملف", size=19, font=FONT_BOLD, color=HEAD, leading=28,
                              space_after=2))
-        story.append(RTLText("تبدأ الدراسة بالنتيجة ثم التفاصيل. الأرقام المالية بالدولار الأمريكي، وكل فرضية مرتبطة "
+        story.append(RTLText("يجمع هذا الملف بيانات المشروع المبدئية ويرتبها لاستخدامها في إعداد الدراسة. الأرقام المالية بالدولار الأمريكي، وكل فرضية مرتبطة "
                              "بمصدرها ودرجة الثقة بها في الملحق.", size=10, color=MUTED))
         story.append(Spacer(1, 8))
         toc_rows = []
@@ -734,17 +734,17 @@ def build_feasibility_pdf(
         story.append(toc)
         story.append(Spacer(1, 16))
         story.append(callout("قبل أن تقرأ", [
-            RTLText("هذه دراسة أولية تُبنى آلياً من البحث المكتبي والمصادر الرسمية المتاحة. كل رقم في النموذج "
-                    "المالي مصنّف بدرجة ثقة: **مرتفعة** إن جاء من مصدر رسمي، و**متوسطة** إن جاء من مصدر بحث، "
-                    "و**منخفضة** إن كان تقديراً بلا مصدر. الفرضيات منخفضة الثقة تحتاج تحققاً ميدانياً قبل القرار.",
+            RTLText("هذا الملف تجميع أولي آلي للبيانات من البحث المكتبي والمصادر الرسمية المتاحة، وليس دراسة جدوى. "
+                    "كل رقم في البيانات المالية مصنّف بدرجة ثقة: **مرتفعة** إن جاء من مصدر رسمي، و**متوسطة** إن جاء من مصدر بحث، "
+                    "و**منخفضة** إن كان تقديراً بلا مصدر. البيانات منخفضة الثقة تحتاج تحققاً ميدانياً قبل استخدامها.",
                     size=9.5, space_after=0, bold_color=HEAD)], W))
 
         # ---- 01 الملخص التنفيذي ----
-        chapter("exec", "الملخص التنفيذي", "النتيجة أولاً، ثم الأسباب.")
+        chapter("exec", "ملخص البيانات", "أهم ما تقوله البيانات المجمّعة.")
         verdict_body = [RTLText(reco["verdict"], size=16, font=FONT_BOLD, color=vcol, space_after=2, leading=24)]
         if reco.get("conditions"):
             verdict_body.append(RTLText(reco["conditions"], size=9.5, space_after=0))
-        story += [callout("التوصية", verdict_body, W, bg=vbg, accent=vcol), Spacer(1, 10)]
+        story += [callout("قراءة المؤشرات", verdict_body, W, bg=vbg, accent=vcol), Spacer(1, 10)]
         pb = metrics.get("payback")
         story += [kpi_cards([
             ("رأس المال (دولار)", _money(metrics.get("capex"))),
@@ -789,7 +789,7 @@ def build_feasibility_pdf(
                 story += render_markdown(market_summary, W)
 
         # ---- المالية ----
-        chapter("financial", SECTIONS["financial"]["title"], "ثلاثة سيناريوهات وتحليل حساسية على النموذج المالي المرفق.")
+        chapter("financial", SECTIONS["financial"]["title"], "ثلاثة سيناريوهات وتحليل حساسية على جدول البيانات المالية المرفق.")
         story.append(RTLText("مقارنة السيناريوهات", size=12.5, font=FONT_BOLD, color=HEAD, space_after=4))
         rows = [["المؤشر", "متشائم", "أساس", "متفائل"]]
         for lab, key, f in (("صافي القيمة الحالية (دولار)", "npv_tv", _money), ("معدل العائد الداخلي", "irr_tv", _pct),
@@ -819,17 +819,18 @@ def build_feasibility_pdf(
             else:
                 story.append(RTLText("تعذّر إعداد مصفوفة المخاطر آلياً؛ تتطلب إعداداً يدوياً.", color=MUTED))
 
-        # ---- التوصية ----
-        chapter("reco", "التوصية والخطوات التالية")
-        story.append(callout("القرار المقترح", [RTLText(reco["verdict"], size=15, font=FONT_BOLD, color=vcol,
+        # ---- قراءة المؤشرات ----
+        chapter("reco", "قراءة المؤشرات والخطوات التالية")
+        story.append(callout("قراءة المؤشرات", [RTLText(reco["verdict"], size=15, font=FONT_BOLD, color=vcol,
                                                         space_after=0, leading=22)], W, bg=vbg, accent=vcol))
         story.append(Spacer(1, 8))
-        story.append(RTLText("أساس التوصية قاعدة ثابتة على مؤشرات النموذج المالي: صافي قيمة حالية موجب، وعائد داخلي "
-                             "أعلى من معدل الخصم، وتغطية خدمة دين 1.2x أو أكثر، وتوثيق نصف الفرضيات على الأقل بمصادر.",
+        story.append(RTLText("تُحسب هذه القراءة آلياً بقاعدة ثابتة على المؤشرات المالية: صافي قيمة حالية موجب، وعائد داخلي "
+                             "أعلى من معدل الخصم، وتغطية خدمة دين 1.2x أو أكثر، وتوثيق نصف الفرضيات على الأقل بمصادر. "
+                             "وهي وصف للأرقام وليست توصية استثمارية.",
                              size=10, color=MUTED))
         low = [a for a in assumptions if a.get("confidence") == "Low"]
         if low:
-            story.append(RTLText("فرضيات تحتاج تحققاً ميدانياً قبل اتخاذ القرار", size=12, font=FONT_BOLD, color=HEAD,
+            story.append(RTLText("بيانات تحتاج تحققاً ميدانياً", size=12, font=FONT_BOLD, color=HEAD,
                                  space_before=6, space_after=4))
             story += [RTLText(a["label"], size=10, bullet=str(i), space_after=3) for i, a in enumerate(low, 1)]
 
@@ -850,7 +851,7 @@ def build_feasibility_pdf(
                                      color=HEAD, space_after=0))
                 story.append(RTLText(f.get("url", ""), size=7.5, color=MUTED, space_after=5, align="left"))
         else:
-            story.append(RTLText("لم تُجمع مصادر بحث في هذه الدراسة.", size=10, color=MUTED))
+            story.append(RTLText("لم تُجمع مصادر بحث في هذا الملف.", size=10, color=MUTED))
         story += [Spacer(1, 14), CondPageBreak(80),
                   RTLText("ملحق ج: تقرير التدقيق والجودة", size=12.5, font=FONT_BOLD, color=HEAD, space_after=4)]
         documented = sum(1 for a in assumptions if a.get("confidence") != "Low")
@@ -870,3 +871,7 @@ def build_feasibility_pdf(
     build(pages)          # تمريرة أولى لمعرفة أرقام الصفحات
     final = dict(pages)
     return build(final)
+
+
+# اسم قديم للتوافق
+build_feasibility_pdf = build_project_pdf

@@ -67,7 +67,7 @@ def test_team_writes_audits_and_builds_docx():
                                  fin.tornado, fin.assumptions, FINDINGS)
     doc = Document(io.BytesIO(raw))
     text = "\n".join(p.text for p in doc.paragraphs)
-    for heading in ("الملخص التنفيذي", "دراسة السوق والمنافسة", "الدراسة المالية", "المخاطر وخطط التخفيف",
+    for heading in ("ملخص البيانات", "بيانات السوق والمنافسة", "البيانات والتقديرات المالية", "المخاطر وخطط التخفيف",
                     "ملحق أ: سجل الفرضيات ومصادرها", "ncsi.gov.om"):
         assert heading in text
     assert len(doc.tables) >= 5
