@@ -79,7 +79,7 @@ def test_cost_tracker_real_metering(monkeypatch, tmp_path):
     expect = 3 * config.PRICES["tavily_usd_per_credit"] + 5 * config.PRICES["llama_usd_per_page"]
     assert abs(t.total_usd() - round(expect, 4)) < 1e-9
     t.stage("presentation", "failed: x")
-    assert "مراحل لم تكتمل" in t.report_html()
+    assert "مراحل واجهت مشاكل" in t.report_html()
     t.persist()
     assert (tmp_path / "c.jsonl").read_text(encoding="utf-8").count("\n") == 1
 

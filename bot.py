@@ -18,7 +18,7 @@ from io import BytesIO
 from typing import Any, Dict
 
 from telegram import ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
-from telegram.error import Conflict
+from telegram.error import Conflict, NetworkError, TimedOut
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -47,7 +47,14 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", 
     level=logging.INFO
 )
+# httpx يسجّل رابط كل طلب كاملاً، ورابط تليجرام يحتوي التوكن: نرفع مستواه حتى لا يظهر التوكن في السجلات
+for _noisy in ("httpx", "httpcore", "telegram.request"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
+
 logger = logging.getLogger("CastlixEngine")
+
+# مهلة قفل الدراسة: يجب أن تتجاوز أطول مسار متوقع (بحث + نموذج + Gamma حتى 300 ثانية)
+PIPELINE_LOCK_SECONDS = 900
 
 (
     CHOOSE_TRACK,
@@ -202,7 +209,7 @@ async def new_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int
 
     uid = update.effective_user.id
     
-    if not cache.acquire_lock(uid, timeout_seconds=300):
+    if not cache.acquire_lock(uid, timeout_seconds=PIPELINE_LOCK_SECONDS):
         await update.message.reply_text("⏳ لديك دراسة قيد الإعداد والمعالجة بالفعل. يرجى الانتظار حتى اكتمالها.")
         return ConversationHandler.END
 
@@ -513,9 +520,14 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.warning("تم رصد Telegram Conflict (طبيعي ومؤقت أثناء تبديل الحاويات في Railway).")
         return
 
+    # 2. أخطاء الشبكة المؤقتة مع خوادم تليجرام: المكتبة تعيد المحاولة تلقائياً، فلا داعي لإزعاج المشرف
+    if isinstance(context.error, (NetworkError, TimedOut)):
+        logger.warning("خطأ شبكة مؤقت مع تليجرام: %s", type(context.error).__name__)
+        return
+
     logger.error("خطأ تشغيلي غير معالج", exc_info=context.error)
     
-    # 2. إرسال الأخطاء الحقيقية غير المعالجة فقط للمشرف
+    # 3. إرسال الأخطاء الحقيقية غير المعالجة فقط للمشرف
     await admin_notify(
         context.application, 
         f"❗ تنبيه تشغيلي: <code>{esc(type(context.error).__name__)}: {esc(str(context.error)[:300])}</code>"

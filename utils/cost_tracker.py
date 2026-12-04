@@ -67,8 +67,8 @@ class CostTracker:
             "llamaparse": self.llama_pages * p.get("llama_usd_per_page", 0.003),
             "gamma": self.gamma_credits * p.get("gamma_usd_per_credit", 0.0),
             "llm": (
-                self.llm_in / 1e6 * p.get("llm_usd_per_mtok_in", 3.0) +
-                self.llm_out / 1e6 * p.get("llm_usd_per_mtok_out", 15.0)
+                self.llm_in / 1e6 * p.get("llm_usd_per_mtok_in", 4.0) +
+                self.llm_out / 1e6 * p.get("llm_usd_per_mtok_out", 20.0)
             ),
         }
 
