@@ -10,6 +10,7 @@ import config
 from utils.country_data import GLOBAL_DOMAINS, OFFICIAL_DOMAINS, resolve_country
 from utils.llm_gateway import LLMGateway
 from utils.telegram_text import esc
+from utils.text_fix import fix_mojibake
 
 logger = logging.getLogger("CastlixMarketAgent")
 
@@ -92,7 +93,7 @@ class MarketResearchAgent:
                 content = (r.get("content") or "").strip()
                 url = (r.get("url") or "").strip()
                 if content and url:
-                    results.append({"url": url, "title": (r.get("title") or url).strip(), "content": content[:1500]})
+                    results.append({"url": url, "title": fix_mojibake((r.get("title") or url).strip()), "content": content[:1500]})
             return {"results": results}
 
         except Exception as exc:
