@@ -171,7 +171,8 @@ class StudyTeam:
         self.max_workers = max_workers
 
     # ------------------------------------------------------------------
-    def _ask(self, system: str, prompt: str, tracker, max_tokens: int = 6000) -> str:
+    def _ask(self, system: str, prompt: str, tracker, max_tokens: Optional[int] = None) -> str:
+        # بلا سقف صغير: التفكير الداخلي لـ Claude يُحتسب ضمن max_tokens (الافتراضي في البوابة 32000)
         return self.gateway.generate_with_failover(prompt=prompt, system_prompt=system,
                                                    tracker=tracker, max_tokens=max_tokens)
 
@@ -186,7 +187,7 @@ class StudyTeam:
     def plan(self, project: str, location: str, capital: str, tracker=None) -> Dict[str, Any]:
         try:
             return _json(self._ask(PLANNER_PROMPT, f"المشروع: {project}\nالموقع: {location}\nرأس المال: {capital}",
-                                   tracker, max_tokens=2000))
+                                   tracker))
         except Exception as exc:  # noqa: BLE001
             logger.warning("تعذر التخطيط: %s", exc)
             return {"sector": "", "key_questions": {}, "search_queries": []}
@@ -208,7 +209,7 @@ class StudyTeam:
         try:
             data = _json(self._ask(RISK_PROMPT, f"المشروع: {ctx['project']} | {ctx['location']}\n\n"
                                                 f"مؤشرات النموذج:\n{ctx['metrics_block']}\n\nالمقتطفات:\n{ctx['snippets']}",
-                                   tracker, max_tokens=3000))
+                                   tracker))
             risks = [r for r in data.get("risks", []) if isinstance(r, dict) and r.get("risk")]
             for r in risks:
                 r["refs"] = [x for x in (r.get("refs") or []) if isinstance(x, int) and 1 <= x <= ctx["n_sources"]]
@@ -222,7 +223,7 @@ class StudyTeam:
         try:
             data = _json(self._ask(AUDITOR_PROMPT, f"مؤشرات النموذج:\n{ctx['metrics_block']}\n\n"
                                                    f"المقتطفات:\n{ctx['snippets']}\n\nالأقسام:\n{body}",
-                                   tracker, max_tokens=4000))
+                                   tracker))
             return [i for i in data.get("issues", []) if isinstance(i, dict) and i.get("section") in SECTIONS]
         except Exception as exc:  # noqa: BLE001
             logger.warning("تعذر التدقيق: %s", exc)
@@ -297,7 +298,7 @@ class StudyTeam:
                 f"المشروع: {project} | {location}\nالتوصية المحسومة: {rec['verdict']}. {rec['conditions']}\n\n"
                 f"مؤشرات النموذج:\n{ctx['metrics_block']}\n\n"
                 + "\n\n".join(f"=== {SECTIONS[k]['title']} ===\n{v[:2500]}" for k, v in sections.items()),
-                tracker, max_tokens=3000,
+                tracker,
             )
             executive = check_citations(executive, ctx["n_sources"])["text"]
         except Exception as exc:  # noqa: BLE001
