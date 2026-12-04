@@ -45,7 +45,7 @@ SYSTEM_PROMPT = """أنت محلل مالي أول تعدّ فرضيات جدو�
 4. حوّل كل العملات إلى دولار أمريكي واذكر سعر التحويل في rationale.
 5. عرّف "الوحدة" بوضوح في unit (مثل: طن، وجبة، اشتراك شهري، غرفة/ليلة) واجعل السعر والتكلفة والطاقة بنفس الوحدة.
 6. اجعل الطاقة الإنتاجية متسقة مع حجم رأس المال المعطى.
-7. أرقام العميل (إن وُجدت) لها الأولوية على البحث: استخدمها كما هي بعد تحويل الوحدة إن لزم، واجعل source_ref = "client".
+7. أرقام العميل (إن وُجدت) لها الأولوية على البحث: استخدمها كما هي بعد تحويل الوحدة إن لزم، واجعل source_ref = "client". والمقتطفات الموسومة «(ملف من العميل)» من ملفات صاحب المشروع: لها الأولوية نفسها، واجعل source_ref رقم ذلك المقتطف.
 8. رأس المال العامل: إذا كانت المادة الخام موسمية (محصول زراعي يُشترى وقت الحصاد ويُخزَّن)، فاجعل nwc_pct يغطي مخزون الخام لأشهر التخزين (تكلفة الخام لتلك الأشهر ÷ الإيراد السنوي) مضافاً إليه الذمم المدينة، واشرح الحساب في rationale.
 9. أجب بـ JSON فقط بهذا الشكل دون أي نص آخر:
 {
@@ -116,8 +116,9 @@ def validate_assumptions(
             source = f"مدخل العميل: {client_figures[:200]}" + (f" | {rationale}" if rationale else "")
         elif src_idx is not None and 1 <= src_idx <= len(findings):
             f = findings[src_idx - 1]
-            confidence = "High" if f.get("official") else "Medium"
-            source = f"[{src_idx}] {f.get('title', '')[:80]} — {f['url']}"
+            # ملف رفعه العميل عن مشروعه بيانات مقدّمة منه: تُعتمد بثقة مرتفعة كمدخلاته المباشرة
+            confidence = "High" if f.get("official") or f.get("client") else "Medium"
+            source = f"[{src_idx}] {f.get('title', '')[:80]}" + (f" — {f['url']}" if f.get("url") else "")
             if rationale:
                 source += f" | {rationale}"
         else:
@@ -160,7 +161,7 @@ class AssumptionExtractor:
         client_figures: str = "",
     ) -> Tuple[Dict[str, Dict[str, Any]], List[str], str]:
         snippets = "\n\n".join(
-            f"[{i}] {'(رسمي) ' if f.get('official') else ''}{f.get('title', '')} — {f.get('url', '')}\n{f.get('content', '')[:1200]}"
+            f"[{i}] {_tag(f)}{f.get('title', '')} — {f.get('url', '')}\n{f.get('content', '')[:1200]}"
             for i, f in enumerate(findings, 1)
         ) or "لا توجد مقتطفات بحث."
         cap_txt = f"{capex_usd:,.0f} دولار (أدخله العميل)" if capex_usd else "غير محدد: قدّره ضمن capex"
@@ -177,6 +178,10 @@ class AssumptionExtractor:
             logger.error("فشل استخراج الفرضيات: %s", exc)
             return {}, [f"تعذّر استخراج الفرضيات التشغيلية من البحث ({type(exc).__name__})."], "وحدة"
         return validate_assumptions(data, findings, capex_usd, client_figures)
+
+
+def _tag(f: Dict[str, Any]) -> str:
+    return "(رسمي) " if f.get("official") else ("(ملف من العميل) " if f.get("client") else "")
 
 
 def build_overrides(

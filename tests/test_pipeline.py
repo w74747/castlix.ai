@@ -95,3 +95,61 @@ def test_pipeline_survives_market_failure(env, monkeypatch):
     assert cache.acquire_lock(7)                                 # تحرير القفل
     cache.release_lock(7)
     assert any("failed" in m for m in sent["msgs"])              # الفشل يظهر في السجلات وتقرير الإدارة بشفافية
+
+
+def test_pipeline_uses_client_files(env, monkeypatch):
+    bot, config, tmp = env
+
+    class FakeMarket:
+        def conduct_research(self, idea, loc, tracker=None):
+            return {"findings": [], "report_html": ""}
+
+    monkeypatch.setattr(bot, "MarketResearchAgent", FakeMarket)
+    seen = {}
+    real_pdf = bot.build_project_pdf
+
+    def spy(*a, **k):
+        seen["findings"], seen["notes"] = a[8], a[10]
+        return real_pdf(*a, **k)
+
+    monkeypatch.setattr(bot, "build_project_pdf", spy)
+    app, sent = _app()
+    from redis_cache import cache
+    assert cache.acquire_lock(7)
+    asyncio.run(bot.run_new_project(app, 99, 7, {
+        "project_idea": "مصنع زيت سمسم", "location": "تشاد", "capital": "",
+        "client_docs": [{"name": "عرض.docx", "text": "عرض سعر خط العصر 480,000 دولار"}],
+    }))
+    names = [d["document"].name for d in sent["docs"]]
+    assert "Castlix_Project_Data.pdf" in names
+    assert any(f.get("client") and "480,000" in f["content"] for f in seen["findings"])
+    assert any("عرض.docx" in n for n in seen["notes"])
+    all_text = "\n".join(sent["msgs"])
+    assert "أرسلها هنا" in all_text                              # دعوة لإرسال ملفات إضافية بعد الصدور
+
+
+def test_upload_after_report_offers_update(env, monkeypatch):
+    bot, config, tmp = env
+    monkeypatch.setattr(bot, "_read_upload", AsyncMock(return_value=("عرض.docx", "عرض سعر 480,000")))
+    started = []
+    monkeypatch.setattr(bot, "run_new_project", lambda app, chat, uid, data: started.append(data) or asyncio.sleep(0))
+    replies = []
+    msg = SimpleNamespace(text="نعم", reply_text=AsyncMock(side_effect=lambda t, **k: replies.append(t)))
+    upd = SimpleNamespace(message=msg, effective_user=SimpleNamespace(id=7), effective_chat=SimpleNamespace(id=99))
+    ctx = SimpleNamespace(user_data={}, application=SimpleNamespace(create_task=lambda c: asyncio.ensure_future(c)))
+
+    # بلا مشروع سابق: يطلب البدء بـ /start
+    assert asyncio.run(bot.after_upload(upd, ctx)) == bot.ConversationHandler.END
+    # بعد صدور ملف مشروع: يعرض إعادة الإصدار ثم يبدأ بالملفات الجديدة
+    ctx.user_data["last_project"] = {"project_idea": "مصنع زيت سمسم", "location": "تشاد"}
+    assert asyncio.run(bot.after_upload(upd, ctx)) == bot.UPDATE_CONFIRM
+
+    async def confirm():
+        state = await bot.update_confirm(upd, ctx)
+        await asyncio.sleep(0)
+        return state
+    assert asyncio.run(confirm()) == bot.ConversationHandler.END
+    assert started and started[0]["client_docs"][0]["name"] == "عرض.docx"
+    assert ctx.user_data["last_project"]["client_docs"]
+    from redis_cache import cache
+    cache.release_lock(7)
