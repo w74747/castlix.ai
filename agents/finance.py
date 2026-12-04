@@ -141,9 +141,11 @@ def default_assumptions(
     """
     فرضيات أولية مُقاسة على رأس المال. كلها placeholders بثقة Low، عدا رأس المال إن أدخله المستخدم.
     """
+    overrides = overrides or {}
     user_capex = capex_usd is not None and capex_usd > 0
-    C = float(capex_usd) if user_capex else 500_000.0
-    price = 100.0
+    # الحجم المرجعي للافتراضات: رأس مال العميل، ثم تقدير وكيل الفرضيات، ثم 500 ألف دولار
+    C = float(capex_usd) if user_capex else float((overrides.get("capex") or {}).get("base") or 500_000.0)
+    price = float((overrides.get("price") or {}).get("base") or 100.0)
     capacity = round(1.2 * C / price, -1) or 10.0
     lib = [
         Assumption("capex", "CAP-01", "إجمالي النفقات الرأسمالية (CapEx) — تُصرف في السنة 0", "USD",
@@ -171,12 +173,12 @@ def default_assumptions(
         Assumption("terminal_g", "FIN-08", "نمو القيمة النهائية (Gordon)", "%", 0.02, 0.01, 0.025, "pct"),
     ]
     by_key = {a.key: a for a in lib}
-    for key, ov in (overrides or {}).items():
+    for key, ov in overrides.items():
         a = by_key.get(key)
         if not a:
             logger.warning("override لمفتاح غير معروف: %s", key)
             continue
-        for fld in ("base", "down", "up", "source", "confidence", "date"):
+        for fld in ("base", "down", "up", "source", "confidence", "date", "unit"):
             if fld in ov:
                 setattr(a, fld, ov[fld])
         if "base" in ov and "down" not in ov:
@@ -573,7 +575,11 @@ class FinancialModelingAgent:
         capex_usd, capex_note = parse_capital(capital_text)
         warnings: List[str] = []
         if capex_usd is None:
-            warnings.append(f"رأس المال غير محدد ({capex_note}) — استُخدم افتراض 500,000 دولار بثقة Low.")
+            est = (overrides or {}).get("capex")
+            if est:
+                warnings.append(f"رأس المال غير محدد ({capex_note}) — قُدِّر من البحث بـ {est['base']:,.0f} دولار (ثقة {est.get('confidence', 'Low')}).")
+            else:
+                warnings.append(f"رأس المال غير محدد ({capex_note}) — استُخدم افتراض 500,000 دولار بثقة Low.")
         items = default_assumptions(capex_usd, capex_note, overrides)
         wb = Workbook()
         _sheet_assumptions(wb, items, project_idea)

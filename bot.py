@@ -32,8 +32,9 @@ from telegram.ext import (
 )
 
 import config
+from agents.assumptions_agent import build_overrides
 from agents.chat_orchestrator import ChatOrchestrator
-from agents.finance import FinancialModelingAgent
+from agents.finance import FinancialModelingAgent, parse_capital
 from agents.market import MarketResearchAgent
 from agents.presentation import PresentationAgent
 from database import Project, InvoiceRecord, SessionLocal, init_db
@@ -224,6 +225,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
     tracker = CostTracker("NEW_FEASIBILITY", user_id)
     bot = app.bot
     market_html = ""
+    market: Dict[str, Any] = {}
     fin = None
     deck_url = None
     project_status = "completed"
@@ -234,7 +236,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
             await safe_send(bot, chat_id, "🔎 جاري مسح المشهد التنافسي ومؤشرات السوق المستهدف...")
             try:
                 agent = MarketResearchAgent()
-                market = await asyncio.to_thread(agent.conduct_research, data["project_idea"], data["location"], tracker)
+                market = await asyncio.to_thread(agent.conduct_research, data["project_idea"], data["location"], tracker) or {}
                 market_html = market.get("report_html", "")
                 tracker.stage("market", "ok")
                 await safe_send(bot, chat_id, market_html)
@@ -245,7 +247,27 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
         else:
             tracker.stage("market", "skipped: TAVILY_API_KEY")
 
-        # 2. بناء النموذج المالي التفاعلي
+        # 2. استخراج الفرضيات من البحث وبيانات الدولة الرسمية (لا رقم بلا مصدر)
+        overrides: Dict[str, Dict[str, Any]] = {}
+        await safe_send(bot, chat_id, "🧮 جاري استخراج فرضيات النموذج من نتائج البحث والمصادر الرسمية...")
+        try:
+            capex_usd, _ = parse_capital(data.get("capital"))
+            overrides, notes = await asyncio.to_thread(
+                build_overrides,
+                data["project_idea"],
+                data["location"],
+                capex_usd,
+                market.get("findings") or [],
+                tracker,
+            )
+            tracker.stage("assumptions", f"ok: {len(overrides)} فرضية من البحث/البيانات الرسمية")
+            for n in notes[:5]:
+                await safe_send(bot, chat_id, f"ℹ️ {esc(n)}")
+        except Exception as exc:
+            logger.exception("assumptions error")
+            tracker.stage("assumptions", f"failed: {type(exc).__name__}")
+
+        # 3. بناء النموذج المالي التفاعلي
         await safe_send(bot, chat_id, "📐 جاري بناء النموذج المالي التفاعلي وهيكلة القوائم والسيناريوهات...")
         try:
             fin = await asyncio.to_thread(
@@ -253,8 +275,8 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 data["project_idea"],
                 data["location"],
                 data.get("capital", "ابحث أنت"),
-                None,
-                None,
+                market or None,
+                overrides or None,
                 tracker
             )
             tracker.stage("finance", "ok")
@@ -268,7 +290,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 f"• صافي القيمة الحالية (NPV): ${m['npv_explicit']:,.0f}\n"
                 f"• معدل العائد الداخلي (IRR): {irr_txt}\n"
                 f"• فترة الاسترداد المتوقعة: {payback}\n"
-                f"• التدقيق على الفرضيات: {fin.undocumented}/{fin.total_assumptions} غير موثقة"
+                f"• الفرضيات الموثقة بمصدر: {fin.total_assumptions - fin.undocumented}/{fin.total_assumptions}"
             )
             await bot.send_document(chat_id=chat_id, document=buf, caption=caption[:1000])
             for w in fin.warnings:
@@ -279,7 +301,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
             project_status = "failed"
             await safe_send(bot, chat_id, "❌ تعذّر بناء النموذج المالي. تم إشعار الإدارة الفنية.")
 
-        # 3. العرض الاستثماري للشركاء (Pitch Deck)
+        # 4. العرض الاستثماري للشركاء (Pitch Deck)
         if fin and config.GAMMA_API_KEY:
             await safe_send(bot, chat_id, "🎨 جاري إعداد العرض الاستثماري التنفيذي للشركاء...")
             try:
@@ -308,7 +330,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
         else:
             tracker.stage("presentation", "skipped")
 
-        # 4. توثيق وحفظ سجل المشروع في PostgreSQL
+        # 5. توثيق وحفظ سجل المشروع في PostgreSQL
         if SessionLocal:
             db = None
             try:
