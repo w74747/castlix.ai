@@ -68,6 +68,9 @@ class LLMGateway:
             return self.claude_client is not None
         return provider in self._openai_clients
 
+    def available_any(self) -> bool:
+        return any(self.available(p) for p in DEFAULT_MODELS)
+
     def _call_claude(self, prompt: str, system_prompt: str, model: str, max_tokens: int, tracker) -> str:
         # البث (stream) يمنع انتهاء مهلة HTTP مع المخرجات الطويلة.
         # fallbacks="default": إن رفض النموذج الطلب لسبب سلامة يعيد الخادم المحاولة بنموذج بديل تلقائياً.

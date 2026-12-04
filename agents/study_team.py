@@ -1,0 +1,310 @@
+"""
+study_team.py — فريق الوكلاء الذي يكتب دراسة الجدوى الكاملة.
+
+التسلسل:
+  1. وكيل التخطيط (Planner): يحدد نوع القطاع والأسئلة الجوهرية لكل قسم واستعلامات بحث إضافية.
+  2. جولة بحث تكميلية بالاستعلامات التي حددها المخطط (تُضاف للمقتطفات المرقمة).
+  3. وكلاء متخصصون (بالتوازي): السوق، الفني والتشغيلي، القانوني والتراخيص، الموارد البشرية،
+     المخاطر (جدول)، ثم قراءة الأداء المالي من أرقام النموذج فقط.
+  4. وكيل التدقيق (Auditor): فحوص آلية للإحالات + مراجعة نقدية بنموذج لغوي، ثم جولة تصحيح واحدة
+     للأقسام التي عليها ملاحظات.
+  5. الملخص التنفيذي والتوصية: التوصية نفسها تُحسب بقواعد ثابتة من المؤشرات المالية (لا يقررها النموذج).
+
+قاعدة عامة لكل الوكلاء: كل رقم في النص يجب أن يحمل إحالة [n] لمقتطف موجود، أو يأتي من النموذج المالي.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional
+
+from utils.llm_gateway import LLMGateway
+
+logger = logging.getLogger("CastlixStudyTeam")
+
+COMMON_RULES = """قواعد إلزامية:
+- اكتب بالعربية الفصحى بأسلوب بيوت الخبرة: الجملة الأولى في كل فقرة هي الاستنتاج، ثم الدليل.
+- كل رقم أو حقيقة من البحث تتبعها إحالة لرقم المقتطف بين قوسين مربعين مثل [4]. لا تُحِل إلى رقم غير موجود.
+- لا تخترع أرقاماً أو أسماء شركات أو جهات أو قوانين. ما لا تجده في المقتطفات اكتبه: "يتطلب تحققاً ميدانياً".
+- الأرقام المالية (NPV، IRR، الإيرادات...) تُؤخذ حصراً من كتلة "مؤشرات النموذج المالي" دون تعديل.
+- التنسيق: فقرات قصيرة، و"### " للعناوين الفرعية، و"- " للنقاط. بلا جداول Markdown وبلا رموز تعبيرية."""
+
+SECTIONS: Dict[str, Dict[str, str]] = {
+    "market": {
+        "title": "دراسة السوق والمنافسة",
+        "brief": "حجم السوق والطلب واتجاهاته، الشرائح المستهدفة، المنافسون الرئيسيون وموقعهم، "
+                 "الأسعار السائدة، الحصة السوقية الممكنة بمنطق واضح، واستراتيجية الدخول والتسويق.",
+    },
+    "technical": {
+        "title": "الدراسة الفنية والتشغيلية",
+        "brief": "وصف المنتج/الخدمة، العملية التشغيلية أو الإنتاجية، الطاقة والمعدات والتقنية، "
+                 "الموقع ومتطلباته، سلسلة الإمداد والمواد الخام، والجدول الزمني للتنفيذ.",
+    },
+    "legal": {
+        "title": "الإطار القانوني والتراخيص",
+        "brief": "الشكل القانوني المناسب، التراخيص والموافقات والجهات المختصة، متطلبات الملكية الأجنبية "
+                 "والتوطين، الاشتراطات البيئية والصحية، والحوافز الاستثمارية المتاحة.",
+    },
+    "hr": {
+        "title": "الهيكل التنظيمي والموارد البشرية",
+        "brief": "الهيكل التنظيمي المقترح، الوظائف الرئيسية وعددها، متطلبات التوطين، "
+                 "ومستويات الرواتب إن وُجدت في المقتطفات.",
+    },
+    "financial": {
+        "title": "الدراسة المالية",
+        "brief": "قراءة تحليلية لمؤشرات النموذج المالي: الربحية، العائد مقارنة بمعدل الخصم، الاسترداد، "
+                 "قدرة خدمة الدين، أهم محركات القيمة من تحليل الحساسية، وجودة توثيق الفرضيات. لا تضف أرقاماً جديدة.",
+    },
+}
+
+PLANNER_PROMPT = """أنت قائد فريق دراسات الجدوى في بيت خبرة استشاري. خطط للدراسة قبل الكتابة.
+أجب بـ JSON فقط:
+{
+  "project_title": "اسم مختصر للمشروع من 3 إلى 8 كلمات يصلح عنواناً لغلاف الدراسة",
+  "sector": "تصنيف القطاع بكلمات قليلة",
+  "business_model": "جملة واحدة",
+  "key_questions": {"market": ["..."], "technical": ["..."], "legal": ["..."], "hr": ["..."]},
+  "search_queries": ["حتى 6 استعلامات بحث دقيقة بالعربية أو الإنجليزية تسد فجوات البيانات"]
+}"""
+
+RISK_PROMPT = """أنت مستشار إدارة مخاطر. حدد أهم 6 إلى 8 مخاطر للمشروع من واقع المقتطفات ومؤشرات النموذج.
+أجب بـ JSON فقط: {"risks": [{"risk": "...", "category": "سوقية|تشغيلية|مالية|تنظيمية|أخرى",
+"likelihood": "منخفض|متوسط|مرتفع", "impact": "منخفض|متوسط|مرتفع", "mitigation": "...", "refs": [1, 3]}]}
+refs أرقام المقتطفات الداعمة إن وجدت."""
+
+AUDITOR_PROMPT = """أنت مدقق جودة مستقل في بيت خبرة. راجع أقسام دراسة الجدوى بعين ناقدة.
+ابحث عن: أرقام بلا إحالة أو بإحالة لا تدعمها، تناقض بين الأقسام، تناقض مع مؤشرات النموذج المالي،
+ادعاءات مبالغ فيها، وأسئلة جوهرية لم يُجب عنها.
+أجب بـ JSON فقط: {"issues": [{"section": "market|technical|legal|hr|financial", "severity": "high|medium|low",
+"issue": "وصف محدد", "fix": "التصحيح المطلوب"}]}. إن لم توجد ملاحظات جوهرية أعد قائمة فارغة."""
+
+EXEC_PROMPT = """أنت شريك في بيت خبرة تكتب الملخص التنفيذي لدراسة جدوى بمبدأ الهرم: النتيجة أولاً.
+التوصية محسومة مسبقاً وتُعطى لك؛ لا تغيّرها، بل اشرح أسبابها في 3 إلى 5 نقاط مدعومة بالأرقام والإحالات،
+ثم أهم شرطين أو ثلاثة للنجاح، ثم الخطوات التالية المقترحة. 250 إلى 400 كلمة."""
+
+
+def _json(raw: str) -> Dict[str, Any]:
+    m = re.search(r"\{.*\}", raw or "", re.DOTALL)
+    return json.loads(m.group(0) if m else raw)
+
+
+def _fmt_money(v: Optional[float]) -> str:
+    return "غير متاح" if v is None else f"{v:,.0f} دولار"
+
+
+def _fmt_pct(v: Optional[float]) -> str:
+    return "غير متاح" if v is None else f"{v:.1%}"
+
+
+def metrics_block(metrics: Dict[str, Any], scenarios: Dict[str, Dict[str, Any]],
+                  tornado: List[Dict[str, Any]], undocumented: int, total: int, wacc: Optional[float]) -> str:
+    """نص ثابت بمؤشرات النموذج يُعطى لكل الوكلاء كمصدر وحيد للأرقام المالية."""
+    pb = metrics.get("payback")
+    lines = [
+        f"- رأس المال: {_fmt_money(metrics.get('capex'))}",
+        f"- إيراد السنة 1: {_fmt_money(metrics.get('revenue_y1'))}؛ إيراد السنة 5: {_fmt_money(metrics.get('revenue_y5'))}",
+        f"- EBITDA السنة 5: {_fmt_money(metrics.get('ebitda_y5'))}؛ هامش EBITDA في السنة 3: {_fmt_pct(metrics.get('ebitda_margin_y3'))}",
+        f"- NPV شاملاً القيمة النهائية: {_fmt_money(metrics.get('npv_tv'))}؛ بدونها: {_fmt_money(metrics.get('npv_explicit'))}",
+        f"- IRR المشروع: {_fmt_pct(metrics.get('irr_tv'))}؛ IRR حملة الأسهم: {_fmt_pct(metrics.get('irr_equity'))}؛ معدل الخصم: {_fmt_pct(wacc)}",
+        f"- فترة الاسترداد: {'أكثر من 5 سنوات' if pb is None else f'{pb:.1f} سنة'}",
+        f"- أدنى DSCR: {'غير متاح' if metrics.get('min_dscr') is None else f'{metrics['min_dscr']:.2f}x'}",
+        f"- استغلال التعادل: {_fmt_pct(metrics.get('break_even_util'))}",
+        f"- الفرضيات الموثقة بمصدر: {total - undocumented} من {total}",
+    ]
+    for name in ("Downside", "Upside"):
+        sc = scenarios.get(name) or {}
+        if sc:
+            lines.append(f"- سيناريو {name}: NPV {_fmt_money(sc.get('npv_tv'))}، IRR {_fmt_pct(sc.get('irr_tv'))}")
+    if tornado:
+        top = "، ".join(t["label"] for t in tornado[:3])
+        lines.append(f"- أكثر المتغيرات تأثيراً على NPV (Tornado ±10%): {top}")
+    return "\n".join(lines)
+
+
+def recommend(metrics: Dict[str, Any], wacc: Optional[float], undocumented: int, total: int) -> Dict[str, str]:
+    """التوصية بقواعد ثابتة قابلة للتدقيق، لا بحكم النموذج اللغوي."""
+    npv = metrics.get("npv_tv") or 0.0
+    irr = metrics.get("irr_tv")
+    dscr = metrics.get("min_dscr")
+    coverage = (total - undocumented) / total if total else 0.0
+    reasons: List[str] = []
+    if npv <= 0 or (irr is not None and wacc is not None and irr < wacc):
+        verdict, code = "غير مجدٍ بالفرضيات الحالية", "NO_GO"
+        reasons.append("صافي القيمة الحالية غير موجب أو العائد الداخلي دون معدل الخصم.")
+    else:
+        verdict, code = "مجدٍ", "GO"
+        if dscr is not None and dscr < 1.2:
+            verdict, code = "مجدٍ بشروط", "CONDITIONAL"
+            reasons.append(f"أدنى تغطية لخدمة الدين {dscr:.2f}x أقل من 1.2x المعتادة لدى البنوك.")
+        if coverage < 0.5:
+            verdict, code = "مجدٍ بشروط", "CONDITIONAL"
+            reasons.append(f"نسبة الفرضيات الموثقة بمصدر {coverage:.0%} فقط؛ يلزم تحقق ميداني قبل الالتزام.")
+    return {"verdict": verdict, "code": code, "conditions": " ".join(reasons)}
+
+
+_CITE = re.compile(r"\[(\d{1,3})\]")
+
+
+def check_citations(text: str, n_sources: int) -> Dict[str, Any]:
+    """فحص آلي: الإحالات الصالحة، وإزالة الإحالات لمصادر غير موجودة."""
+    refs = [int(x) for x in _CITE.findall(text)]
+    bad = sorted({r for r in refs if not 1 <= r <= n_sources})
+    cleaned = _CITE.sub(lambda m: m.group(0) if 1 <= int(m.group(1)) <= n_sources else "", text)
+    return {"text": cleaned, "valid": len(refs) - sum(1 for r in refs if r in bad), "invalid": bad}
+
+
+@dataclass
+class StudyDraft:
+    plan: Dict[str, Any]
+    sections: Dict[str, str]
+    risks: List[Dict[str, Any]]
+    executive: str
+    recommendation: Dict[str, str]
+    qa_notes: List[str] = field(default_factory=list)
+
+
+class StudyTeam:
+    def __init__(self, gateway: Optional[LLMGateway] = None, max_workers: int = 4):
+        self.gateway = gateway or LLMGateway()
+        self.max_workers = max_workers
+
+    # ------------------------------------------------------------------
+    def _ask(self, system: str, prompt: str, tracker, max_tokens: Optional[int] = None) -> str:
+        # بلا سقف صغير: التفكير الداخلي لـ Claude يُحتسب ضمن max_tokens (الافتراضي في البوابة 32000)
+        return self.gateway.generate_with_failover(prompt=prompt, system_prompt=system,
+                                                   tracker=tracker, max_tokens=max_tokens)
+
+    @staticmethod
+    def snippets(findings: List[Dict[str, Any]], limit_chars: int = 900) -> str:
+        return "\n\n".join(
+            f"[{i}] {'(رسمي) ' if f.get('official') else ''}{f.get('title', '')} — {f.get('url', '')}\n"
+            f"{(f.get('content') or '')[:limit_chars]}"
+            for i, f in enumerate(findings, 1)
+        ) or "لا توجد مقتطفات."
+
+    def plan(self, project: str, location: str, capital: str, tracker=None) -> Dict[str, Any]:
+        try:
+            return _json(self._ask(PLANNER_PROMPT, f"المشروع: {project}\nالموقع: {location}\nرأس المال: {capital}",
+                                   tracker))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("تعذر التخطيط: %s", exc)
+            return {"sector": "", "key_questions": {}, "search_queries": []}
+
+    def _write_section(self, key: str, ctx: Dict[str, Any], tracker, feedback: str = "") -> str:
+        sec = SECTIONS[key]
+        questions = "\n".join(f"- {q}" for q in (ctx["plan"].get("key_questions", {}).get(key) or []))
+        prompt = (
+            f"المشروع: {ctx['project']} | الموقع: {ctx['location']} | القطاع: {ctx['plan'].get('sector', '')}\n\n"
+            f"اكتب قسم «{sec['title']}» (400 إلى 700 كلمة). يغطي: {sec['brief']}\n"
+            + (f"أسئلة المخطط لهذا القسم:\n{questions}\n" if questions else "")
+            + (f"\nملاحظات المدقق الواجب تصحيحها:\n{feedback}\n" if feedback else "")
+            + f"\nمؤشرات النموذج المالي:\n{ctx['metrics_block']}\n\nمقتطفات البحث:\n{ctx['snippets']}"
+        )
+        text = self._ask(f"أنت خبير {sec['title']} في بيت خبرة استشاري.\n{COMMON_RULES}", prompt, tracker)
+        return check_citations(text, ctx["n_sources"])["text"]
+
+    def _risks(self, ctx: Dict[str, Any], tracker) -> List[Dict[str, Any]]:
+        try:
+            data = _json(self._ask(RISK_PROMPT, f"المشروع: {ctx['project']} | {ctx['location']}\n\n"
+                                                f"مؤشرات النموذج:\n{ctx['metrics_block']}\n\nالمقتطفات:\n{ctx['snippets']}",
+                                   tracker))
+            risks = [r for r in data.get("risks", []) if isinstance(r, dict) and r.get("risk")]
+            for r in risks:
+                r["refs"] = [x for x in (r.get("refs") or []) if isinstance(x, int) and 1 <= x <= ctx["n_sources"]]
+            return risks[:10]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("تعذر تحليل المخاطر: %s", exc)
+            return []
+
+    def _audit(self, ctx: Dict[str, Any], sections: Dict[str, str], tracker) -> List[Dict[str, Any]]:
+        body = "\n\n".join(f"=== {k}: {SECTIONS[k]['title']} ===\n{v}" for k, v in sections.items())
+        try:
+            data = _json(self._ask(AUDITOR_PROMPT, f"مؤشرات النموذج:\n{ctx['metrics_block']}\n\n"
+                                                   f"المقتطفات:\n{ctx['snippets']}\n\nالأقسام:\n{body}",
+                                   tracker))
+            return [i for i in data.get("issues", []) if isinstance(i, dict) and i.get("section") in SECTIONS]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("تعذر التدقيق: %s", exc)
+            return []
+
+    # ------------------------------------------------------------------
+    def run(
+        self,
+        project: str,
+        location: str,
+        capital: str,
+        findings: List[Dict[str, Any]],
+        fin_metrics: Dict[str, Any],
+        scenarios: Dict[str, Dict[str, Any]],
+        tornado: List[Dict[str, Any]],
+        undocumented: int,
+        total_assumptions: int,
+        wacc: Optional[float],
+        tracker=None,
+        plan: Optional[Dict[str, Any]] = None,
+        progress: Optional[Callable[[str], None]] = None,
+    ) -> StudyDraft:
+        say = progress or (lambda _m: None)
+        plan = plan or self.plan(project, location, capital, tracker)
+        ctx = {
+            "project": project, "location": location, "plan": plan,
+            "snippets": self.snippets(findings), "n_sources": len(findings),
+            "metrics_block": metrics_block(fin_metrics, scenarios, tornado, undocumented, total_assumptions, wacc),
+        }
+
+        say("✍️ فريق الوكلاء المتخصصين يكتب أقسام الدراسة...")
+        sections: Dict[str, str] = {}
+        with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+            futures = {k: pool.submit(self._write_section, k, ctx, tracker) for k in SECTIONS}
+            risk_future = pool.submit(self._risks, ctx, tracker)
+            for k, fut in futures.items():
+                try:
+                    sections[k] = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    logger.error("فشل قسم %s: %s", k, exc)
+                    sections[k] = "تعذّر إعداد هذا القسم آلياً في هذه المحاولة؛ يتطلب إعداداً يدوياً."
+            risks = risk_future.result()
+
+        say("🔍 وكيل التدقيق يراجع الاتساق والمصادر...")
+        qa_notes: List[str] = []
+        issues = self._audit(ctx, sections, tracker)
+        to_fix: Dict[str, List[str]] = {}
+        for i in issues:
+            qa_notes.append(f"[{i.get('severity', 'medium')}] {SECTIONS[i['section']]['title']}: {i.get('issue', '')}")
+            if i.get("severity") in ("high", "medium"):
+                to_fix.setdefault(i["section"], []).append(f"- {i.get('issue', '')} ← {i.get('fix', '')}")
+        if to_fix:
+            say(f"🛠 تصحيح {len(to_fix)} قسم بناءً على ملاحظات التدقيق...")
+            with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
+                fixes = {k: pool.submit(self._write_section, k, ctx, tracker, "\n".join(v)) for k, v in to_fix.items()}
+                for k, fut in fixes.items():
+                    try:
+                        sections[k] = fut.result()
+                        qa_notes.append(f"صُحِّح قسم «{SECTIONS[k]['title']}» بعد التدقيق.")
+                    except Exception as exc:  # noqa: BLE001
+                        logger.error("فشل تصحيح %s: %s", k, exc)
+        for k, v in sections.items():
+            n_cites = len(_CITE.findall(v))
+            if k != "financial" and n_cites == 0 and findings:
+                qa_notes.append(f"تنبيه: قسم «{SECTIONS[k]['title']}» بلا أي إحالة لمصدر؛ يُقرأ كتحليل غير موثق.")
+
+        rec = recommend(fin_metrics, wacc, undocumented, total_assumptions)
+        say("🧾 كتابة الملخص التنفيذي...")
+        try:
+            executive = self._ask(
+                f"{EXEC_PROMPT}\n{COMMON_RULES}",
+                f"المشروع: {project} | {location}\nالتوصية المحسومة: {rec['verdict']}. {rec['conditions']}\n\n"
+                f"مؤشرات النموذج:\n{ctx['metrics_block']}\n\n"
+                + "\n\n".join(f"=== {SECTIONS[k]['title']} ===\n{v[:2500]}" for k, v in sections.items()),
+                tracker,
+            )
+            executive = check_citations(executive, ctx["n_sources"])["text"]
+        except Exception as exc:  # noqa: BLE001
+            logger.error("فشل الملخص التنفيذي: %s", exc)
+            executive = f"التوصية: {rec['verdict']}. {rec['conditions']}"
+
+        return StudyDraft(plan=plan, sections=sections, risks=risks, executive=executive,
+                          recommendation=rec, qa_notes=qa_notes)

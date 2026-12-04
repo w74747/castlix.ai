@@ -1,0 +1,872 @@
+"""
+report_pdf.py — يبني تقرير دراسة الجدوى كملف PDF عربي أنيق بخلفية بيضاء وألوان فاتحة.
+
+الاتجاه من اليمين لليسار يُعالَج يدوياً: نلفّ السطور على النص المنطقي، ثم نرتّب كل سطر بصرياً
+(تشكيل الحروف عبر arabic_reshaper وخوارزمية الاتجاه عبر python-bidi). الخط Tajawal مضمّن في الملف
+فيظهر التقرير بالشكل نفسه على أي جهاز.
+"""
+from __future__ import annotations
+
+import datetime as _dt
+import html
+import io
+import re
+import unicodedata
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import arabic_reshaper
+from bidi.algorithm import get_display
+from reportlab.lib.colors import HexColor, white
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.platypus import (BaseDocTemplate, CondPageBreak, Flowable, Frame, KeepTogether, NextPageTemplate,
+                                PageBreak, PageTemplate, Spacer, Table, TableStyle)
+
+import config_branding as brand
+from utils.text_fix import fix_mojibake  # noqa: F401  (يُعاد تصديره)
+from agents.study_team import SECTIONS
+
+# ---------------------------------------------------------------------------
+# الهوية: ألوان فاتحة على ورق أبيض دائماً
+# ---------------------------------------------------------------------------
+INK = HexColor("#3B4350")        # نص المتن: رمادي أردوازي مريح، ليس أسود
+HEAD = HexColor("#2C4A6E")       # العناوين: كحلي متوسط
+GOLD = HexColor("#B08D57")       # الوسوم الصغيرة والأرقام
+GOLD_LINE = HexColor("#E6D9C3")
+GOLD_PALE = HexColor("#FBF7F0")
+BLUE_PALE = HexColor("#EEF3F9")
+BLUE_SOFT = HexColor("#DCE6F2")
+ROW_ALT = HexColor("#F8FAFC")
+BORDER = HexColor("#E3E8EF")
+MUTED = HexColor("#7A8494")
+GREEN, GREEN_PALE = HexColor("#2E7D5B"), HexColor("#EAF6EF")
+AMBER, AMBER_PALE = HexColor("#A86A12"), HexColor("#FDF5E6")
+ROSE, ROSE_PALE = HexColor("#B4474B"), HexColor("#FCEEEE")
+
+VERDICT_COLORS = {"GO": (GREEN, GREEN_PALE), "CONDITIONAL": (AMBER, AMBER_PALE), "NO_GO": (ROSE, ROSE_PALE)}
+CONF_AR = {"High": "مرتفعة", "Medium": "متوسطة", "Low": "منخفضة"}
+
+FONT_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts"
+FONT, FONT_BOLD, FONT_MED = "Tajawal", "Tajawal-Bold", "Tajawal-Medium"
+_fonts_ready = False
+
+
+def _register_fonts() -> None:
+    global _fonts_ready
+    if _fonts_ready:
+        return
+    pdfmetrics.registerFont(TTFont(FONT, str(FONT_DIR / "Tajawal-Regular.ttf")))
+    pdfmetrics.registerFont(TTFont(FONT_BOLD, str(FONT_DIR / "Tajawal-Bold.ttf")))
+    pdfmetrics.registerFont(TTFont(FONT_MED, str(FONT_DIR / "Tajawal-Medium.ttf")))
+    # Tajawal لا يحوي بعض أشكال العرض المنفصلة (Isolated)؛ نعيدها للحرف الأصلي الذي يُرسم منفصلاً أصلاً
+    cmap = pdfmetrics.getFont(FONT).face.charToGlyph
+    for c in list(range(0xFB50, 0xFE00)) + list(range(0xFE70, 0xFEFD)):
+        if c not in cmap:
+            parts = unicodedata.decomposition(chr(c)).split()
+            if parts and parts[0].startswith("<"):
+                _FALLBACK[c] = "".join(chr(int(x, 16)) for x in parts[1:])
+    _fonts_ready = True
+
+
+_FALLBACK: Dict[int, str] = {}
+
+
+def _shape(s: str) -> str:
+    return arabic_reshaper.reshape(s).translate(_FALLBACK)
+
+
+# ---------------------------------------------------------------------------
+# تنظيف النص القادم من الوكلاء والبحث
+# ---------------------------------------------------------------------------
+_EMOJI = re.compile("[\U0001F000-\U0001FAFF☀-➿⬀-⯿️‍⃣]")
+_TAGS = re.compile(r"<[^>]+>")
+
+
+def clean(text: Any) -> str:
+    s = html.unescape(_TAGS.sub("", str(text or "")))
+    s = _EMOJI.sub("", fix_mojibake(s))
+    return s.replace("‏", "").replace("‎", "").replace("\t", " ")
+
+
+def short_title(project: str, plan: Optional[Dict[str, Any]] = None, limit: int = 70) -> str:
+    """اسم مختصر للمشروع: من وكيل التخطيط إن وجد، وإلا أول جملة من الوصف."""
+    t = clean((plan or {}).get("project_title") or "").strip()
+    if not t:
+        t = re.split(r"[.:؛\n]|\s\(|،\s*(?:يتفق|ويستطيع|مصادر)", clean(project).strip(), maxsplit=1)[0].strip()
+    if len(t) > limit:
+        t = t[:limit].rsplit(" ", 1)[0] + "…"
+    return t or "مشروع جديد"
+
+
+# ---------------------------------------------------------------------------
+# محرك النص من اليمين لليسار
+# ---------------------------------------------------------------------------
+_AR = re.compile("[؀-ۿݐ-ݿࢠ-ࣿﭐ-﷿ﹰ-﻿]")
+_LTR = re.compile(r"[A-Za-z0-9À-ɏ]")
+_BOLD = re.compile(r"\*\*(.+?)\*\*")
+
+
+class _Tok:
+    __slots__ = ("raw", "font", "size", "color", "w", "kind")
+
+    def __init__(self, raw: str, font: str, size: float, color):
+        self.raw, self.font, self.size, self.color = raw, font, size, color
+        self.kind = "R" if _AR.search(raw) else ("L" if _LTR.search(raw) else "N")
+        self.w = pdfmetrics.stringWidth(_shape(raw), font, size)
+
+
+def _tokens(text: str, font: str, bold_font: str, size: float, color, bold_color=None) -> List[_Tok]:
+    out: List[_Tok] = []
+    pos = 0
+    segs: List[Tuple[str, bool]] = []
+    for m in _BOLD.finditer(text):
+        segs.append((text[pos:m.start()], False))
+        segs.append((m.group(1), True))
+        pos = m.end()
+    segs.append((text[pos:], False))
+    for seg, b in segs:
+        for w in seg.replace("**", "").split():
+            out.append(_Tok(w, bold_font if b else font, size, (bold_color or color) if b else color))
+    return out
+
+
+def _split_long(tok: _Tok, width: float) -> List[_Tok]:
+    if tok.w <= width:
+        return [tok]
+    parts, cur = [], ""
+    for ch in tok.raw:
+        if cur and pdfmetrics.stringWidth(cur + ch, tok.font, tok.size) > width:
+            parts.append(cur)
+            cur = ""
+        cur += ch
+    if cur:
+        parts.append(cur)
+    return [_Tok(p, tok.font, tok.size, tok.color) for p in parts]
+
+
+def _wrap(toks: List[_Tok], width: float) -> List[List[_Tok]]:
+    lines: List[List[_Tok]] = []
+    cur: List[_Tok] = []
+    cur_w = 0.0
+    for t0 in toks:
+        for t in _split_long(t0, width):
+            sp = pdfmetrics.stringWidth(" ", t.font, t.size)
+            add = t.w + (sp if cur else 0)
+            if cur and cur_w + add > width:
+                lines.append(cur)
+                cur, cur_w = [t], t.w
+            else:
+                cur.append(t)
+                cur_w += add
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _line_width(line: List[_Tok]) -> float:
+    return sum(t.w for t in line) + sum(pdfmetrics.stringWidth(" ", t.font, t.size) for t in line[1:])
+
+
+def _draw_line(canv, line: List[_Tok], right_x: float, y: float) -> None:
+    """يرسم سطراً منطقياً مرتباً بصرياً بدءاً من الحافة اليمنى."""
+    if not line:
+        return
+    if len({(t.font, t.size, str(t.color)) for t in line}) == 1:
+        t = line[0]
+        vis = get_display(_shape(" ".join(x.raw for x in line)), base_dir="R")
+        canv.setFont(t.font, t.size)
+        canv.setFillColor(t.color)
+        canv.drawRightString(right_x, y, vis)
+        return
+    # خطوط مختلطة (غامق داخل السطر): نجمع الكلمات اللاتينية المتتالية في كتلة واحدة من اليسار لليمين
+    kinds = [t.kind for t in line]
+    for i, k in enumerate(kinds):
+        if k == "N":
+            left = next((kinds[j] for j in range(i - 1, -1, -1) if kinds[j] != "N"), "R")
+            right = next((kinds[j] for j in range(i + 1, len(kinds)) if kinds[j] != "N"), "R")
+            kinds[i] = "L" if left == right == "L" else "R"
+    runs: List[Tuple[str, List[_Tok]]] = []
+    for t, k in zip(line, kinds):
+        if k == "L" and runs and runs[-1][0] == "L":
+            runs[-1][1].append(t)
+        else:
+            runs.append((k, [t]))
+    x = right_x
+    for k, toks in runs:
+        sp = pdfmetrics.stringWidth(" ", toks[0].font, toks[0].size)
+        if k == "R":
+            t = toks[0]
+            x -= t.w
+            canv.setFont(t.font, t.size)
+            canv.setFillColor(t.color)
+            canv.drawString(x, y, get_display(_shape(t.raw), base_dir="R"))
+        else:
+            total = _line_width(toks)
+            x -= total
+            xx = x
+            for t in toks:
+                canv.setFont(t.font, t.size)
+                canv.setFillColor(t.color)
+                canv.drawString(xx, y, get_display(t.raw, base_dir="L"))
+                xx += t.w + sp
+        x -= sp
+
+
+def draw_rtl(canv, text: str, right_x: float, y: float, font: str = FONT, size: float = 9, color=INK) -> float:
+    """سطر واحد على اللوحة مباشرة (الغلاف والتذييل). يعيد عرض السطر."""
+    toks = _tokens(clean(text), font, FONT_BOLD, size, color)
+    _draw_line(canv, toks, right_x, y)
+    return _line_width(toks)
+
+
+class RTLText(Flowable):
+    """فقرة عربية قابلة للالتفاف والانقسام بين الصفحات، مع دعم **غامق** والنقاط والترقيم."""
+
+    def __init__(self, text: str, size: float = 10.5, font: str = FONT, color=INK, bold_font: str = FONT_BOLD,
+                 bold_color=None, leading: Optional[float] = None, align: str = "right", space_before: float = 0,
+                 space_after: float = 5, indent: float = 0, bullet: Optional[str] = None, bullet_color=GOLD,
+                 on_draw: Optional[Callable[[int], None]] = None, _lines=None):
+        super().__init__()
+        self.text = clean(text)
+        self.size, self.font, self.color = size, font, color
+        self.bold_font, self.bold_color = bold_font, bold_color
+        self.leading = leading or size * 1.65
+        self.align, self.indent = align, indent
+        self.spaceBefore, self.spaceAfter = space_before, space_after
+        self.bullet, self.bullet_color = bullet, bullet_color
+        self.on_draw = on_draw
+        self._lines = _lines
+        self._avail = 0.0
+
+    def _bullet_room(self) -> float:
+        if self.bullet is None:
+            return 0
+        return self.size * 1.9 if self.bullet != "•" else self.size * 1.2
+
+    def wrap(self, aw, ah):
+        self._avail = aw
+        if self._lines is None:
+            toks = _tokens(self.text, self.font, self.bold_font, self.size, self.color, self.bold_color)
+            self._lines = _wrap(toks, max(aw - self.indent - self._bullet_room(), 20))
+        self.height = max(len(self._lines), 1) * self.leading
+        self.width = aw
+        return aw, self.height
+
+    def split(self, aw, ah):
+        self.wrap(aw, ah)
+        n = int(ah // self.leading)
+        if n <= 0 or n >= len(self._lines) or len(self._lines) < 4 or n < 2:
+            return []
+        n = min(n, len(self._lines) - 2)  # لا نترك سطراً يتيماً
+        kw = dict(size=self.size, font=self.font, color=self.color, bold_font=self.bold_font,
+                  bold_color=self.bold_color, leading=self.leading, align=self.align, indent=self.indent,
+                  bullet_color=self.bullet_color)
+        a = RTLText("", space_before=self.spaceBefore, space_after=0, bullet=self.bullet,
+                    on_draw=self.on_draw, _lines=self._lines[:n], **kw)
+        b = RTLText("", space_after=self.spaceAfter, bullet=None, _lines=self._lines[n:], **kw)
+        b.indent = self.indent + self._bullet_room()
+        return [a, b]
+
+    def draw(self):
+        c = self.canv
+        if self.on_draw:
+            self.on_draw(c.getPageNumber())
+        right = self._avail - self.indent
+        y = self.height - self.size * 1.05
+        if self.bullet is not None:
+            if self.bullet == "•":
+                c.setFillColor(self.bullet_color)
+                c.circle(right - self.size * 0.3, y + self.size * 0.33, self.size * 0.17, stroke=0, fill=1)
+            else:
+                r = self.size * 0.72
+                cx, cy = right - r, y + self.size * 0.33
+                c.setFillColor(GOLD_PALE)
+                c.setStrokeColor(GOLD)
+                c.setLineWidth(0.6)
+                c.circle(cx, cy, r, stroke=1, fill=1)
+                c.setFillColor(GOLD)
+                c.setFont(FONT_BOLD, self.size * 0.78)
+                c.drawCentredString(cx, cy - self.size * 0.27, self.bullet)
+            right -= self._bullet_room()
+        for line in self._lines:
+            if self.align == "center":
+                lw = _line_width(line)
+                _draw_line(c, line, (self._avail + lw) / 2, y)
+            elif self.align == "left":
+                _draw_line(c, line, _line_width(line), y)
+            else:
+                _draw_line(c, line, right, y)
+            y -= self.leading
+
+
+# ---------------------------------------------------------------------------
+# مكونات التصميم
+# ---------------------------------------------------------------------------
+class Rule(Flowable):
+    def __init__(self, color=GOLD_LINE, thickness: float = 0.7, space: float = 6, width_frac: float = 1.0):
+        super().__init__()
+        self.color, self.thickness, self.space, self.frac = color, thickness, space, width_frac
+
+    def wrap(self, aw, ah):
+        self.width = aw
+        return aw, self.space * 2
+
+    def draw(self):
+        self.canv.setStrokeColor(self.color)
+        self.canv.setLineWidth(self.thickness)
+        self.canv.line(self.width * (1 - self.frac), self.space, self.width, self.space)
+
+
+def P(text, **kw) -> RTLText:
+    return RTLText(text, **kw)
+
+
+def label(text: str) -> RTLText:
+    return RTLText(text, size=8.5, font=FONT_BOLD, color=GOLD, space_after=1)
+
+
+def rtl_table(rows: Sequence[Sequence[Any]], weights: Sequence[float], width: float, header: bool = True,
+              size: float = 9, zebra: bool = True, header_bg=BLUE_PALE, first_bold: bool = False) -> Table:
+    """جدول من اليمين لليسار: العمود الأول منطقياً يظهر في أقصى اليمين."""
+    total = float(sum(weights))
+    widths = [width * w / total for w in weights][::-1]
+    data = []
+    for r_i, row in enumerate(rows):
+        cells = []
+        for c_i, v in enumerate(row):
+            if isinstance(v, (Flowable, list)):
+                cells.append(v)
+                continue
+            is_head = header and r_i == 0
+            bold = is_head or (first_bold and c_i == 0)
+            cells.append(RTLText(str(v if v is not None else "—"), size=size, space_after=0,
+                                 font=FONT_BOLD if bold else FONT, color=HEAD if bold else INK,
+                                 leading=size * 1.5))
+        data.append(cells[::-1])
+    t = Table(data, colWidths=widths, repeatRows=1 if header else 0)
+    style = [
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("TOPPADDING", (0, 0), (-1, -1), 5), ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6), ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+        ("LINEBELOW", (0, 0), (-1, -1), 0.5, BORDER),
+    ]
+    if header:
+        style += [("BACKGROUND", (0, 0), (-1, 0), header_bg), ("LINEBELOW", (0, 0), (-1, 0), 0.9, BLUE_SOFT)]
+    if zebra:
+        for i in range(1 if header else 0, len(data)):
+            if (i - (1 if header else 0)) % 2 == 1:
+                style.append(("BACKGROUND", (0, i), (-1, i), ROW_ALT))
+    t.setStyle(TableStyle(style))
+    return t
+
+
+def callout(title: str, body: List[Flowable], width: float, bg=GOLD_PALE, accent=GOLD) -> Table:
+    inner: List[Flowable] = []
+    if title:
+        inner.append(RTLText(title, size=9, font=FONT_BOLD, color=accent, space_after=3))
+    inner += body
+    t = Table([[inner]], colWidths=[width])
+    t.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), bg),
+        ("LINEAFTER", (0, 0), (-1, -1), 2.2, accent),
+        ("LEFTPADDING", (0, 0), (-1, -1), 12), ("RIGHTPADDING", (0, 0), (-1, -1), 12),
+        ("TOPPADDING", (0, 0), (-1, -1), 9), ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+    ]))
+    return t
+
+
+def kpi_cards(items: List[Tuple[str, str]], width: float) -> Table:
+    """بطاقات مؤشرات: الرقم كبير والوصف صغير تحته."""
+    gap = 6
+    n = len(items)
+    cw = (width - gap * (n - 1)) / n
+    cells = []
+    for lab, val in items:
+        cells.append([RTLText(val, size=15, font=FONT_BOLD, color=HEAD, space_after=0, align="center", leading=20),
+                      RTLText(lab, size=8, color=MUTED, space_after=0, align="center", leading=11)])
+    row, widths = [], []
+    for i, c in enumerate(cells[::-1]):
+        if i:
+            row.append("")
+            widths.append(gap)
+        row.append(c)
+        widths.append(cw)
+    t = Table([row], colWidths=widths)
+    st = [("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("TOPPADDING", (0, 0), (-1, -1), 9),
+          ("BOTTOMPADDING", (0, 0), (-1, -1), 8), ("LEFTPADDING", (0, 0), (-1, -1), 4),
+          ("RIGHTPADDING", (0, 0), (-1, -1), 4)]
+    for i in range(0, len(row), 2):
+        st += [("BACKGROUND", (i, 0), (i, 0), BLUE_PALE), ("LINEABOVE", (i, 0), (i, 0), 1.6, GOLD)]
+    t.setStyle(TableStyle(st))
+    return t
+
+
+class TornadoChart(Flowable):
+    """مخطط الحساسية: أعمدة أفقية حول صافي القيمة الحالية في سيناريو الأساس."""
+
+    def __init__(self, items: List[Dict[str, Any]], base: float):
+        super().__init__()
+        self.items = [i for i in items if i.get("low") is not None and i.get("high") is not None][:8]
+        self.base = base or 0.0
+
+    def wrap(self, aw, ah):
+        self.width = aw
+        self.height = 22 * len(self.items) + 26
+        return aw, self.height
+
+    def draw(self):
+        c = self.canv
+        if not self.items:
+            return
+        label_w = self.width * 0.32
+        chart_w = self.width - label_w - 10
+        lo = min(min(i["low"], i["high"]) for i in self.items + [{"low": self.base, "high": self.base}])
+        hi = max(max(i["low"], i["high"]) for i in self.items + [{"low": self.base, "high": self.base}])
+        span = (hi - lo) or 1.0
+
+        def X(v):
+            return 4 + (v - lo) / span * (chart_w - 8)
+
+        y = self.height - 22
+        for it in self.items:
+            draw_rtl(c, it.get("label", ""), self.width, y + 4, FONT, 8.5, INK)
+            a, b = sorted((it["low"], it["high"]))
+            if a < self.base:
+                c.setFillColor(ROSE_PALE)
+                c.setStrokeColor(HexColor("#E8B7B9"))
+                c.rect(X(a), y, X(min(b, self.base)) - X(a), 13, stroke=1, fill=1)
+            if b > self.base:
+                c.setFillColor(GREEN_PALE)
+                c.setStrokeColor(HexColor("#A9D8BF"))
+                c.rect(X(max(a, self.base)), y, X(b) - X(max(a, self.base)), 13, stroke=1, fill=1)
+            y -= 22
+        c.setStrokeColor(GOLD)
+        c.setLineWidth(1)
+        c.line(X(self.base), 14, X(self.base), self.height - 4)
+        c.setFont(FONT, 7.5)
+        c.setFillColor(MUTED)
+        c.drawString(4, 2, _money(lo))
+        c.drawRightString(chart_w - 4, 2, _money(hi))
+        c.drawCentredString(X(self.base), 2, _money(self.base))
+
+
+# ---------------------------------------------------------------------------
+# تحويل نص الوكلاء (Markdown بسيط) إلى عناصر
+# ---------------------------------------------------------------------------
+_NUM = re.compile(r"^(\d{1,2})[.)]\s+(.*)$")
+
+
+def render_markdown(text: str, width: float) -> List[Flowable]:
+    out: List[Flowable] = []
+    lines = clean(text).splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
+        if not line or re.fullmatch(r"[-_=*]{3,}", line):
+            continue
+        if line.startswith("|"):
+            block = [line]
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                block.append(lines[i].strip())
+                i += 1
+            rows = [[c.strip() for c in r.strip("|").split("|")] for r in block
+                    if not re.fullmatch(r"[\s|:\-]+", r)]
+            if rows:
+                n = max(len(r) for r in rows)
+                rows = [r + [""] * (n - len(r)) for r in rows]
+                out += [rtl_table(rows, [1.0] * n, width, size=8.5), Spacer(1, 8)]
+            continue
+        if line.startswith("#"):
+            level = len(line) - len(line.lstrip("#"))
+            txt = line.lstrip("#").strip().replace("**", "")
+            out.append(CondPageBreak(60))
+            if level <= 2:
+                out.append(RTLText(txt, size=12.5, font=FONT_BOLD, color=HEAD, space_before=8, space_after=4))
+            else:
+                out.append(RTLText(txt, size=11, font=FONT_BOLD, color=GOLD, space_before=6, space_after=3))
+            continue
+        if line.startswith(">"):
+            out += [callout("", [RTLText(line.lstrip("> ").strip(), size=10, space_after=0)], width), Spacer(1, 6)]
+            continue
+        if line.startswith(("- ", "• ", "* ", "· ")):
+            out.append(RTLText(line[2:].strip(), size=10.5, bullet="•", space_after=3, bold_color=HEAD))
+            continue
+        m = _NUM.match(line)
+        if m:
+            out.append(RTLText(m.group(2), size=10.5, bullet=m.group(1), space_after=4, bold_color=HEAD))
+            continue
+        out.append(RTLText(line, size=10.5, space_after=6, bold_color=HEAD))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# تنسيق القيم
+# ---------------------------------------------------------------------------
+# القيم السالبة بين قوسين (العرف المحاسبي): علامة الناقص تنتقل لطرف الرقم الآخر داخل النص العربي
+def _neg(txt: str, v: float) -> str:
+    return f"({txt})" if v < 0 else txt
+
+
+def _money(v: Optional[float]) -> str:
+    return "—" if v is None else _neg(f"{abs(v):,.0f}", v)
+
+
+def _usd(v: Optional[float]) -> str:
+    return "—" if v is None else f"{_money(v)} دولار"
+
+
+def _pct(v: Optional[float]) -> str:
+    return "—" if v is None else _neg(f"{abs(v):.1%}", v)
+
+
+AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر",
+             "نوفمبر", "ديسمبر"]
+
+
+def ar_date(d: Optional[_dt.date] = None) -> str:
+    d = d or _dt.date.today()
+    return f"{d.day} {AR_MONTHS[d.month - 1]} {d.year}"
+
+
+def _val(a: Dict[str, Any], key: str) -> str:
+    v = a.get(key)
+    if v is None:
+        return "—"
+    return {"pct": _pct, "usd": _money}.get(a.get("fmt"), lambda x: f"{x:,.2f}" if isinstance(x, float) else str(x))(v)
+
+
+# ---------------------------------------------------------------------------
+# القالب: الغلاف والتذييل
+# ---------------------------------------------------------------------------
+PAGE_W, PAGE_H = A4
+MARGIN_X, MARGIN_TOP, MARGIN_BOTTOM = 50, 54, 58
+
+
+class _Doc(BaseDocTemplate):
+    def __init__(self, buf, meta: Dict[str, Any]):
+        super().__init__(buf, pagesize=A4, leftMargin=MARGIN_X, rightMargin=MARGIN_X, topMargin=MARGIN_TOP,
+                         bottomMargin=MARGIN_BOTTOM, title=meta["title"], author="Castlix Advisory",
+                         subject="دراسة جدوى اقتصادية", creator="Castlix Advisory")
+        self.meta = meta
+        frame = Frame(MARGIN_X, MARGIN_BOTTOM, PAGE_W - 2 * MARGIN_X, PAGE_H - MARGIN_TOP - MARGIN_BOTTOM, id="body",
+                      leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
+        self.addPageTemplates([PageTemplate("cover", [frame], onPage=self._cover),
+                               PageTemplate("body", [frame], onPage=self._footer)])
+
+    def _footer(self, c, doc):
+        c.saveState()
+        y = 34
+        c.setStrokeColor(GOLD_LINE)
+        c.setLineWidth(0.6)
+        c.line(MARGIN_X, y + 12, PAGE_W - MARGIN_X, y + 12)
+        right = PAGE_W - MARGIN_X
+        c.setFont(FONT_BOLD, 8.5)
+        c.setFillColor(HEAD)
+        c.drawRightString(right, y, "Castlix")
+        w = pdfmetrics.stringWidth("Castlix", FONT_BOLD, 8.5) + 6
+        draw_rtl(c, f"سري  ·  {self.meta['short']}  ·  {self.meta['date']}", right - w, y, FONT, 7.5, MUTED)
+        c.setFont(FONT, 8)
+        c.setFillColor(MUTED)
+        c.drawString(MARGIN_X, y, str(c.getPageNumber() - 1))
+        c.restoreState()
+
+    def _cover(self, c, doc):
+        m = self.meta
+        c.saveState()
+        # ورق أبيض مع لمسات زخرفية فاتحة جداً
+        c.setFillColor(white)
+        c.rect(0, 0, PAGE_W, PAGE_H, stroke=0, fill=1)
+        for r, col in ((250, "#FBF8F2"), (190, "#F7F1E6"), (130, "#F2EADB")):
+            c.setFillColor(HexColor(col))
+            c.circle(70, PAGE_H - 60, r, stroke=0, fill=1)
+        c.setFillColor(HexColor("#F3F6FA"))
+        c.circle(PAGE_W + 40, 120, 210, stroke=0, fill=1)
+        c.setFillColor(GOLD)
+        c.rect(PAGE_W - MARGIN_X - 46, PAGE_H - 70, 46, 2.2, stroke=0, fill=1)
+
+        right = PAGE_W - MARGIN_X
+        c.setFont(FONT_BOLD, 20)
+        c.setFillColor(HEAD)
+        c.drawRightString(right, PAGE_H - 100, "Castlix Advisory")
+        draw_rtl(c, "القلعة الرقمية للاستشارات  ·  ذكاء استثماري موثوق", right, PAGE_H - 118, FONT, 9, GOLD)
+
+        # وسم الوثيقة
+        tag = "دراسة جدوى اقتصادية  ·  سري"
+        tw = pdfmetrics.stringWidth(_shape(tag), FONT_BOLD, 8.5) + 22
+        top = PAGE_H * 0.55
+        c.setStrokeColor(GOLD)
+        c.setFillColor(GOLD_PALE)
+        c.setLineWidth(0.8)
+        c.roundRect(right - tw, top, tw, 20, 3, stroke=1, fill=1)
+        draw_rtl(c, tag, right - 11, top + 6.5, FONT_BOLD, 8.5, GOLD)
+
+        # العنوان والوصف
+        y = top - 18
+        for line in _wrap(_tokens(m["short"], FONT_BOLD, FONT_BOLD, 26, HEAD), PAGE_W - 2 * MARGIN_X)[:3]:
+            y -= 38
+            _draw_line(c, line, right, y)
+        y -= 28
+        draw_rtl(c, "دراسة جدوى ونموذج مالي متكامل", right, y, FONT_MED, 15, GOLD)
+        y -= 26
+        desc = clean(m["project"])
+        if len(desc) > 420:
+            desc = desc[:420].rsplit(" ", 1)[0] + "…"
+        for line in _wrap(_tokens(desc, FONT, FONT_BOLD, 9.5, MUTED), PAGE_W - 2 * MARGIN_X - 40)[:6]:
+            y -= 16
+            _draw_line(c, line, right, y)
+
+        # شريط البيانات
+        y = 150
+        c.setStrokeColor(GOLD_LINE)
+        c.line(MARGIN_X, y + 34, PAGE_W - MARGIN_X, y + 34)
+        cols = [("الموقع", m["location"]), ("رأس المال", m["capital"]), ("تاريخ الإصدار", m["date"]),
+                ("التوصية", m["verdict"])]
+        cw = (PAGE_W - 2 * MARGIN_X) / len(cols)
+        for i, (lab, val) in enumerate(cols):
+            x = right - i * cw
+            draw_rtl(c, lab, x, y + 16, FONT_BOLD, 7.5, GOLD)
+            vc = VERDICT_COLORS.get(m["code"], (HEAD, None))[0] if lab == "التوصية" else HEAD
+            txt = val if len(val) <= 24 else val[:23] + "…"
+            draw_rtl(c, txt, x, y, FONT_BOLD, 10, vc)
+
+        # إخلاء المسؤولية
+        y = 92
+        for line in _wrap(_tokens(clean(brand.DISCLAIMER_TEXT), FONT, FONT_BOLD, 7.5, MUTED), PAGE_W - 2 * MARGIN_X):
+            _draw_line(c, line, right, y)
+            y -= 12
+        c.restoreState()
+
+
+# ---------------------------------------------------------------------------
+# بناء التقرير
+# ---------------------------------------------------------------------------
+CHAPTER_DESC = {
+    "exec": "التوصية وأهم المؤشرات وأسبابها في صفحة واحدة.",
+    "overview": "تعريف المشروع ونموذج العمل والنطاق.",
+    "market": "حجم السوق والمنافسون والأسعار وفرص الدخول.",
+    "technical": "المتطلبات الفنية والتشغيلية والموقع.",
+    "legal": "التراخيص والاشتراطات التنظيمية في بلد المشروع.",
+    "hr": "الهيكل التنظيمي والكوادر وتكاليفها.",
+    "financial": "السيناريوهات والحساسية ومؤشرات الربحية.",
+    "risks": "أهم المخاطر واحتمالها وأثرها وخطط التخفيف.",
+    "reco": "القرار المقترح والشروط والخطوات التالية.",
+    "appx": "سجل الفرضيات ومصادرها، والمراجع، وتقرير التدقيق.",
+}
+
+
+def build_feasibility_pdf(
+    project: str,
+    location: str,
+    capital: str,
+    draft=None,                               # StudyDraft أو None إن لم يتوفر نموذج لغوي
+    metrics: Optional[Dict[str, Any]] = None,
+    scenarios: Optional[Dict[str, Dict[str, Any]]] = None,
+    tornado: Optional[List[Dict[str, Any]]] = None,
+    assumptions: Optional[List[Dict[str, Any]]] = None,
+    findings: Optional[List[Dict[str, Any]]] = None,
+    market_summary: str = "",
+    notes: Optional[List[str]] = None,
+    recommendation: Optional[Dict[str, str]] = None,
+) -> bytes:
+    _register_fonts()
+    metrics, scenarios = metrics or {}, scenarios or {}
+    tornado, assumptions, findings, notes = tornado or [], assumptions or [], findings or [], notes or []
+    plan = (getattr(draft, "plan", None) or {}) if draft else {}
+    sections = (getattr(draft, "sections", None) or {}) if draft else {}
+    reco = (draft.recommendation if draft else None) or recommendation or {"verdict": "يتطلب مراجعة", "code": "CONDITIONAL"}
+    code = reco.get("code", "CONDITIONAL")
+    vcol, vbg = VERDICT_COLORS.get(code, (HEAD, BLUE_PALE))
+
+    meta = {
+        "project": project, "short": short_title(project, plan), "location": clean(location) or "—",
+        "capital": clean(capital) or "تقدير آلي", "date": ar_date(),
+        "verdict": reco["verdict"], "code": code, "title": "",
+    }
+    meta["title"] = f"دراسة جدوى — {meta['short']}"
+    W = PAGE_W - 2 * MARGIN_X
+
+    # الفصول المتاحة فعلاً (لا نعرض فصلاً فارغاً)
+    chapters: List[Tuple[str, str]] = [("exec", "الملخص التنفيذي"), ("overview", "نظرة عامة على المشروع")]
+    for k in ("market", "technical", "legal", "hr"):
+        if sections.get(k) or (k == "market" and market_summary):
+            chapters.append((k, SECTIONS[k]["title"]))
+    chapters.append(("financial", SECTIONS["financial"]["title"]))
+    if draft is not None:
+        chapters.append(("risks", "المخاطر وخطط التخفيف"))
+    chapters += [("reco", "التوصية والخطوات التالية"), ("appx", "الملاحق")]
+
+    def build(pages: Dict[str, int]) -> bytes:
+        story: List[Flowable] = [NextPageTemplate("body"), PageBreak()]
+        num = {k: i for i, (k, _) in enumerate(chapters, 1)}
+
+        def chapter(key: str, title: str, intro: str = "") -> None:
+            story.append(PageBreak())
+
+            def rec(p, key=key):
+                pages.setdefault(key, p - 1)
+
+            story.append(RTLText(f"القسم {num[key]:02d}", size=8.5, font=FONT_BOLD, color=GOLD, space_after=0,
+                                 on_draw=rec))
+            story.append(RTLText(title, size=19, font=FONT_BOLD, color=HEAD, space_after=2, leading=28))
+            if intro:
+                story.append(RTLText(intro, size=10, color=MUTED, space_after=0))
+            story.append(Rule(space=7))
+
+        # ---- المحتويات ----
+        story.append(label("المحتويات"))
+        story.append(RTLText("ما الذي تحتويه هذه الدراسة", size=19, font=FONT_BOLD, color=HEAD, leading=28,
+                             space_after=2))
+        story.append(RTLText("تبدأ الدراسة بالنتيجة ثم التفاصيل. الأرقام المالية بالدولار الأمريكي، وكل فرضية مرتبطة "
+                             "بمصدرها ودرجة الثقة بها في الملحق.", size=10, color=MUTED))
+        story.append(Spacer(1, 8))
+        toc_rows = []
+        for i, (k, t) in enumerate(chapters, 1):
+            toc_rows.append([
+                RTLText(f"{i:02d}", size=10, font=FONT_BOLD, color=GOLD, space_after=0),
+                [RTLText(t, size=11, font=FONT_BOLD, color=HEAD, space_after=0),
+                 RTLText(CHAPTER_DESC.get(k, ""), size=8.5, color=MUTED, space_after=0)],
+                RTLText(str(pages.get(k, "")), size=10, color=MUTED, space_after=0, align="left"),
+            ])
+        toc = rtl_table(toc_rows, [0.6, 8, 0.8], W, header=False, zebra=False)
+        story.append(toc)
+        story.append(Spacer(1, 16))
+        story.append(callout("قبل أن تقرأ", [
+            RTLText("هذه دراسة أولية تُبنى آلياً من البحث المكتبي والمصادر الرسمية المتاحة. كل رقم في النموذج "
+                    "المالي مصنّف بدرجة ثقة: **مرتفعة** إن جاء من مصدر رسمي، و**متوسطة** إن جاء من مصدر بحث، "
+                    "و**منخفضة** إن كان تقديراً بلا مصدر. الفرضيات منخفضة الثقة تحتاج تحققاً ميدانياً قبل القرار.",
+                    size=9.5, space_after=0, bold_color=HEAD)], W))
+
+        # ---- 01 الملخص التنفيذي ----
+        chapter("exec", "الملخص التنفيذي", "النتيجة أولاً، ثم الأسباب.")
+        verdict_body = [RTLText(reco["verdict"], size=16, font=FONT_BOLD, color=vcol, space_after=2, leading=24)]
+        if reco.get("conditions"):
+            verdict_body.append(RTLText(reco["conditions"], size=9.5, space_after=0))
+        story += [callout("التوصية", verdict_body, W, bg=vbg, accent=vcol), Spacer(1, 10)]
+        pb = metrics.get("payback")
+        story += [kpi_cards([
+            ("رأس المال (دولار)", _money(metrics.get("capex"))),
+            ("صافي القيمة الحالية (دولار)", _money(metrics.get("npv_tv"))),
+            ("معدل العائد الداخلي", _pct(metrics.get("irr_tv"))),
+            ("فترة الاسترداد", "أكثر من 5 سنوات" if pb is None else f"{pb:.1f} سنة"),
+        ], W), Spacer(1, 12)]
+        if draft is not None and draft.executive:
+            story += render_markdown(draft.executive, W)
+        story.append(Spacer(1, 6))
+        story.append(rtl_table([
+            ["المؤشر", "القيمة في سيناريو الأساس"],
+            ["صافي القيمة الحالية شاملاً القيمة النهائية", _usd(metrics.get("npv_tv"))],
+            ["صافي القيمة الحالية خلال 5 سنوات فقط", _usd(metrics.get("npv_explicit"))],
+            ["معدل العائد الداخلي شاملاً القيمة النهائية", _pct(metrics.get("irr_tv"))],
+            ["معدل العائد الداخلي خلال 5 سنوات فقط", _pct(metrics.get("irr_explicit"))],
+            ["أدنى نسبة تغطية لخدمة الدين", "—" if metrics.get("min_dscr") is None else f"{metrics['min_dscr']:.2f}x"],
+            ["إيراد السنة الخامسة", _usd(metrics.get("revenue_y5"))],
+        ], [2.2, 1.4], W, first_bold=True))
+
+        # ---- 02 نظرة عامة ----
+        chapter("overview", "نظرة عامة على المشروع")
+        story.append(RTLText(project, size=10.5, space_after=10))
+        story.append(rtl_table([
+            ["البند", "الوصف"],
+            ["المشروع", meta["short"]], ["الموقع", meta["location"]], ["رأس المال المقترح", meta["capital"]],
+            ["القطاع", plan.get("sector") or "—"], ["نموذج العمل", plan.get("business_model") or "—"],
+        ], [1, 3], W, first_bold=True))
+        if notes:
+            story += [Spacer(1, 12), callout("ملاحظات على البيانات المستخدمة",
+                                             [RTLText(n, size=9.5, bullet="•", space_after=2) for n in notes],
+                                             W, bg=AMBER_PALE, accent=AMBER)]
+
+        # ---- الفصول المتخصصة ----
+        for k in ("market", "technical", "legal", "hr"):
+            if k not in num:
+                continue
+            chapter(k, SECTIONS[k]["title"])
+            if sections.get(k):
+                story += render_markdown(sections[k], W)
+            else:
+                story += render_markdown(market_summary, W)
+
+        # ---- المالية ----
+        chapter("financial", SECTIONS["financial"]["title"], "ثلاثة سيناريوهات وتحليل حساسية على النموذج المالي المرفق.")
+        story.append(RTLText("مقارنة السيناريوهات", size=12.5, font=FONT_BOLD, color=HEAD, space_after=4))
+        rows = [["المؤشر", "متشائم", "أساس", "متفائل"]]
+        for lab, key, f in (("صافي القيمة الحالية (دولار)", "npv_tv", _money), ("معدل العائد الداخلي", "irr_tv", _pct),
+                            ("إيراد السنة 5 (دولار)", "revenue_y5", _money),
+                            ("EBITDA السنة 5 (دولار)", "ebitda_y5", _money)):
+            rows.append([lab] + [f((scenarios.get(s) or {}).get(key)) for s in ("Downside", "Base", "Upside")])
+        story += [rtl_table(rows, [2, 1, 1, 1], W, first_bold=True), Spacer(1, 12)]
+        if tornado:
+            story.append(KeepTogether([
+                RTLText("تحليل الحساسية", size=12.5, font=FONT_BOLD, color=HEAD, space_after=1),
+                RTLText("أثر تغيير كل متغير بنسبة 10% صعوداً وهبوطاً على صافي القيمة الحالية (دولار). "
+                        "الخط الذهبي هو سيناريو الأساس.", size=9, color=MUTED, space_after=6),
+                TornadoChart(tornado, metrics.get("npv_tv") or 0.0),
+            ]))
+            story.append(Spacer(1, 12))
+        if sections.get("financial"):
+            story += render_markdown(sections["financial"], W)
+
+        # ---- المخاطر ----
+        if "risks" in num:
+            chapter("risks", "المخاطر وخطط التخفيف")
+            if draft.risks:
+                story.append(rtl_table([["الخطر", "الفئة", "الاحتمال", "الأثر", "التخفيف"]] + [
+                    [r.get("risk", "") + ("  " + " ".join(f"[{x}]" for x in r.get("refs", [])) if r.get("refs") else ""),
+                     r.get("category", ""), r.get("likelihood", ""), r.get("impact", ""), r.get("mitigation", "")]
+                    for r in draft.risks], [3, 1, 0.9, 0.9, 3.2], W, size=8.5))
+            else:
+                story.append(RTLText("تعذّر إعداد مصفوفة المخاطر آلياً؛ تتطلب إعداداً يدوياً.", color=MUTED))
+
+        # ---- التوصية ----
+        chapter("reco", "التوصية والخطوات التالية")
+        story.append(callout("القرار المقترح", [RTLText(reco["verdict"], size=15, font=FONT_BOLD, color=vcol,
+                                                        space_after=0, leading=22)], W, bg=vbg, accent=vcol))
+        story.append(Spacer(1, 8))
+        story.append(RTLText("أساس التوصية قاعدة ثابتة على مؤشرات النموذج المالي: صافي قيمة حالية موجب، وعائد داخلي "
+                             "أعلى من معدل الخصم، وتغطية خدمة دين 1.2x أو أكثر، وتوثيق نصف الفرضيات على الأقل بمصادر.",
+                             size=10, color=MUTED))
+        low = [a for a in assumptions if a.get("confidence") == "Low"]
+        if low:
+            story.append(RTLText("فرضيات تحتاج تحققاً ميدانياً قبل اتخاذ القرار", size=12, font=FONT_BOLD, color=HEAD,
+                                 space_before=6, space_after=4))
+            story += [RTLText(a["label"], size=10, bullet=str(i), space_after=3) for i, a in enumerate(low, 1)]
+
+        # ---- الملاحق ----
+        chapter("appx", "الملاحق")
+        story.append(RTLText("ملحق أ: سجل الفرضيات ومصادرها", size=12.5, font=FONT_BOLD, color=HEAD, space_after=4))
+        if assumptions:
+            story.append(rtl_table([["الرمز", "الفرضية", "الوحدة", "أساس", "متشائم", "متفائل", "الثقة", "المصدر"]] + [
+                [a["id"], a["label"], a["unit"], _val(a, "base"), _val(a, "down"), _val(a, "up"),
+                 CONF_AR.get(a["confidence"], a["confidence"]), a["source"]] for a in assumptions
+            ], [0.95, 2, 0.9, 0.9, 0.9, 0.9, 0.8, 2.1], W, size=7.5))
+        story += [Spacer(1, 14), CondPageBreak(80),
+                  RTLText("ملحق ب: المصادر", size=12.5, font=FONT_BOLD, color=HEAD, space_after=4)]
+        if findings:
+            for i, f in enumerate(findings, 1):
+                tag = "رسمي  ·  " if f.get("official") else ""
+                story.append(RTLText(f"[{i}]  {tag}{fix_mojibake(f.get('title', ''))}", size=9, font=FONT_MED,
+                                     color=HEAD, space_after=0))
+                story.append(RTLText(f.get("url", ""), size=7.5, color=MUTED, space_after=5, align="left"))
+        else:
+            story.append(RTLText("لم تُجمع مصادر بحث في هذه الدراسة.", size=10, color=MUTED))
+        story += [Spacer(1, 14), CondPageBreak(80),
+                  RTLText("ملحق ج: تقرير التدقيق والجودة", size=12.5, font=FONT_BOLD, color=HEAD, space_after=4)]
+        documented = sum(1 for a in assumptions if a.get("confidence") != "Low")
+        official = sum(1 for f in findings if f.get("official"))
+        story.append(kpi_cards([("فرضيات موثقة بمصدر", f"{documented} / {len(assumptions)}"),
+                                ("مصادر رسمية", f"{official} / {len(findings)}"),
+                                ("ملاحظات المدقق", str(len(getattr(draft, "qa_notes", []) or [])))], W))
+        story.append(Spacer(1, 8))
+        for n in (getattr(draft, "qa_notes", None) or ["لم يسجل المدقق ملاحظات جوهرية."]):
+            story.append(RTLText(n, size=9.5, bullet="•", space_after=3))
+
+        buf = io.BytesIO()
+        _Doc(buf, meta).build(story)
+        return buf.getvalue()
+
+    pages: Dict[str, int] = {}
+    build(pages)          # تمريرة أولى لمعرفة أرقام الصفحات
+    final = dict(pages)
+    return build(final)

@@ -10,6 +10,7 @@ import config
 from utils.country_data import GLOBAL_DOMAINS, OFFICIAL_DOMAINS, resolve_country
 from utils.llm_gateway import LLMGateway
 from utils.telegram_text import esc
+from utils.text_fix import fix_mojibake
 
 logger = logging.getLogger("CastlixMarketAgent")
 
@@ -92,12 +93,28 @@ class MarketResearchAgent:
                 content = (r.get("content") or "").strip()
                 url = (r.get("url") or "").strip()
                 if content and url:
-                    results.append({"url": url, "title": (r.get("title") or url).strip(), "content": content[:1500]})
+                    results.append({"url": url, "title": fix_mojibake((r.get("title") or url).strip()), "content": content[:1500]})
             return {"results": results}
 
         except Exception as exc:
             logger.error(f"خطأ أثناء استعلام Tavily عن «{query[:40]}»: {exc}")
             return {"results": []}
+
+    def supplementary_search(
+        self, queries: List[str], existing: List[Dict[str, Any]], tracker=None
+    ) -> List[Dict[str, Any]]:
+        """بحث تكميلي باستعلامات وكيل التخطيط؛ يعيد المقتطفات الجديدة فقط (بلا تكرار روابط)."""
+        seen = {f["url"] for f in existing}
+        out: List[Dict[str, Any]] = []
+        for q in queries:
+            for r in self._execute_search(q, tracker=tracker)["results"]:
+                if r["url"] in seen:
+                    continue
+                seen.add(r["url"])
+                host = r["url"].split("/")[2] if "://" in r["url"] else ""
+                out.append({**r, "topic": "planner", "official": host.endswith(".gov") or ".gov." in host
+                            or any(host.endswith(d) for d in GLOBAL_DOMAINS)})
+        return out
 
     def conduct_research(
         self,

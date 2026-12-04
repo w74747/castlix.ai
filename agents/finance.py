@@ -560,6 +560,8 @@ class FinanceResult:
     total_assumptions: int
     warnings: List[str]
     capital_usd: float
+    tornado: List[Dict[str, Any]] = field(default_factory=list)
+    assumptions: List[Dict[str, Any]] = field(default_factory=list)  # سجل الفرضيات للتقرير
 
 
 class FinancialModelingAgent:
@@ -618,4 +620,10 @@ class FinancialModelingAgent:
             total_assumptions=len(items), 
             warnings=warnings,
             capital_usd=base["capex"],
+            tornado=sens.get("tornado", []),
+            assumptions=[
+                {"id": a.id, "key": a.key, "label": a.label, "unit": a.unit, "base": a.base, "down": a.down,
+                 "up": a.up, "fmt": a.fmt, "source": a.source, "confidence": a.confidence}
+                for a in items
+            ],
         )
