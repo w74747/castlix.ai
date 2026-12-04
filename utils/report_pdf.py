@@ -109,12 +109,15 @@ _LTR = re.compile(r"[A-Za-z0-9À-ɏ]")
 _BOLD = re.compile(r"\*\*(.+?)\*\*")
 
 
+_REFTOK = re.compile(r"[(\[]?\[\d{1,3}\][)\].,،:;؛]*")   # إحالة مثل [2]. تتبع اتجاه ما حولها
+
+
 class _Tok:
     __slots__ = ("raw", "font", "size", "color", "w", "kind")
 
     def __init__(self, raw: str, font: str, size: float, color):
         self.raw, self.font, self.size, self.color = raw, font, size, color
-        self.kind = "R" if _AR.search(raw) else ("L" if _LTR.search(raw) else "N")
+        self.kind = "R" if _AR.search(raw) else ("N" if _REFTOK.fullmatch(raw) or not _LTR.search(raw) else "L")
         self.w = pdfmetrics.stringWidth(_shape(raw), font, size)
 
 
@@ -170,11 +173,27 @@ def _line_width(line: List[_Tok]) -> float:
     return sum(t.w for t in line) + sum(pdfmetrics.stringWidth(" ", t.font, t.size) for t in line[1:])
 
 
+# مصادر الملف (رقم الإحالة ← المصدر) والإحالات المرسومة في الصفحة الحالية، لتذييل كل صفحة بمصادرها
+_SRC: Dict[int, Dict[str, Any]] = {}
+_PAGE_REFS: set = set()
+_REF = re.compile(r"\[(\d{1,3})\]")
+
+
+def _refs_in(raw: str) -> List[int]:
+    return [int(n) for n in _REF.findall(raw) if int(n) in _SRC]
+
+
 def _draw_line(canv, line: List[_Tok], right_x: float, y: float) -> None:
     """يرسم سطراً منطقياً مرتباً بصرياً بدءاً من الحافة اليمنى."""
     if not line:
         return
-    if len({(t.font, t.size, str(t.color)) for t in line}) == 1:
+    has_ref = False
+    for t in line:
+        r = _refs_in(t.raw)
+        if r:
+            _PAGE_REFS.update(r)
+            has_ref = True
+    if not has_ref and len({(t.font, t.size, str(t.color)) for t in line}) == 1:
         t = line[0]
         vis = get_display(_shape(" ".join(x.raw for x in line)), base_dir="R")
         canv.setFont(t.font, t.size)
@@ -203,6 +222,9 @@ def _draw_line(canv, line: List[_Tok], right_x: float, y: float) -> None:
             canv.setFont(t.font, t.size)
             canv.setFillColor(t.color)
             canv.drawString(x, y, get_display(_shape(t.raw), base_dir="R"))
+            r = _refs_in(t.raw)
+            if r and _SRC[r[0]].get("url"):
+                canv.linkURL(_SRC[r[0]]["url"], (x, y - 2, x + t.w, y + t.size), relative=1)
         else:
             total = _line_width(toks)
             x -= total
@@ -211,6 +233,9 @@ def _draw_line(canv, line: List[_Tok], right_x: float, y: float) -> None:
                 canv.setFont(t.font, t.size)
                 canv.setFillColor(t.color)
                 canv.drawString(xx, y, get_display(t.raw, base_dir="L"))
+                r = _refs_in(t.raw)
+                if r and _SRC[r[0]].get("url"):   # رقم الإحالة قابل للنقر ويفتح المصدر
+                    canv.linkURL(_SRC[r[0]]["url"], (xx, y - 2, xx + t.w, y + t.size), relative=1)
                 xx += t.w + sp
         x -= sp
 
@@ -552,7 +577,8 @@ def _val(a: Dict[str, Any], key: str) -> str:
 # القالب: الغلاف والتذييل
 # ---------------------------------------------------------------------------
 PAGE_W, PAGE_H = A4
-MARGIN_X, MARGIN_TOP, MARGIN_BOTTOM = 50, 54, 58
+FOOTNOTE_H = 60          # مساحة محجوزة أسفل كل صفحة لمصادرها
+MARGIN_X, MARGIN_TOP, MARGIN_BOTTOM = 50, 54, 58 + FOOTNOTE_H
 
 
 class _Doc(BaseDocTemplate):
@@ -563,8 +589,57 @@ class _Doc(BaseDocTemplate):
         self.meta = meta
         frame = Frame(MARGIN_X, MARGIN_BOTTOM, PAGE_W - 2 * MARGIN_X, PAGE_H - MARGIN_TOP - MARGIN_BOTTOM, id="body",
                       leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
-        self.addPageTemplates([PageTemplate("cover", [frame], onPage=self._cover),
-                               PageTemplate("body", [frame], onPage=self._footer)])
+        self.addPageTemplates([PageTemplate("cover", [frame], onPage=self._cover, onPageEnd=self._clear_refs),
+                               PageTemplate("body", [frame], onPage=self._footer, onPageEnd=self._footnotes)])
+
+    @staticmethod
+    def _clear_refs(c, doc):
+        _PAGE_REFS.clear()
+
+    def _footnotes(self, c, doc):
+        """تذييل الصفحة بالمصادر المستشهد بها فيها: الرقم والعنوان والموقع، وكلها روابط قابلة للنقر."""
+        refs = sorted(_PAGE_REFS)
+        _PAGE_REFS.clear()
+        if not refs:
+            return
+        c.saveState()
+        width = PAGE_W - 2 * MARGIN_X
+        right = PAGE_W - MARGIN_X
+        size, leading = 6.8, 8.6
+        top = 52 + FOOTNOTE_H - 6
+        c.setStrokeColor(GOLD)
+        c.setLineWidth(0.6)
+        c.line(right - 70, top + 4, right, top + 4)
+        max_lines = int((FOOTNOTE_H - 10) // leading)
+        per_item = width if len(refs) <= max_lines else width / 2 - 8
+        items = []
+        for n in refs:
+            f = _SRC[n]
+            host = (f.get("url") or "").split("/")[2].replace("www.", "") if "://" in (f.get("url") or "") else ""
+            label = f"[{n}] " + ("رسمي · " if f.get("official") else "") + clean(f.get("title", ""))
+            label = re.sub(r"\s+", " ", label).strip()
+            tail = f" — {host}" if host else ""
+            while label and _line_width(_tokens(label + tail, FONT, FONT_BOLD, size, INK)) > per_item:
+                label = label.rsplit(" ", 1)[0] + "…" if " " in label.strip("…") else label[:-2] + "…"
+            items.append((label + tail, f.get("url") or ""))
+        y, x = top - leading + 2, right
+        lines_used = 1
+        for text, url in items:
+            toks = _tokens(text, FONT, FONT_BOLD, size, HEAD)
+            w = _line_width(toks)
+            if x - w < MARGIN_X - 0.5:
+                lines_used += 1
+                if lines_used > max_lines:
+                    draw_rtl(c, "… وبقية مصادر هذه الصفحة في سجل الفرضيات.", right, y - leading, FONT, size, MUTED)
+                    break
+                y -= leading
+                x = right
+            _draw_line(c, toks, x, y)
+            if url:
+                c.linkURL(url, (x - w, y - 2, x, y + size), relative=1)
+            x -= w + 14
+        _PAGE_REFS.clear()   # أرقام التذييل نفسه لا تُحسب على الصفحة التالية
+        c.restoreState()
 
     def _footer(self, c, doc):
         c.saveState()
@@ -691,7 +766,7 @@ CHAPTER_DESC = {
     "financial": "السيناريوهات والحساسية ومؤشرات الربحية.",
     "risks": "أهم المخاطر واحتمالها وأثرها وخطط التخفيف.",
     "reco": "قراءة المؤشرات والبيانات المطلوب استكمالها.",
-    "appx": "سجل الفرضيات ومصادرها، والمراجع، وتقرير التدقيق.",
+    "appx": "سجل الفرضيات ومصادرها وتقرير التدقيق. مصادر كل صفحة في تذييلها.",
 }
 
 
@@ -712,6 +787,9 @@ def build_project_pdf(
     _register_fonts()
     metrics, scenarios = metrics or {}, scenarios or {}
     tornado, assumptions, findings, notes = tornado or [], assumptions or [], findings or [], notes or []
+    _SRC.clear()
+    _SRC.update({i: f for i, f in enumerate(findings, 1)})
+    _PAGE_REFS.clear()
     plan = (getattr(draft, "plan", None) or {}) if draft else {}
     sections = (getattr(draft, "sections", None) or {}) if draft else {}
     reco = (draft.recommendation if draft else None) or recommendation or {"verdict": "يتطلب مراجعة", "code": "CONDITIONAL"}
@@ -918,22 +996,7 @@ def build_project_pdf(
                  CONF_AR.get(a["confidence"], a["confidence"]), a["source"]] for a in assumptions
             ], [0.95, 2, 0.9, 0.9, 0.9, 0.9, 0.8, 2.1], W, size=7.5))
         story += [Spacer(1, 14), CondPageBreak(80),
-                  RTLText("ملحق ب: المصادر", size=12.5, font=FONT_BOLD, color=HEAD, space_after=4)]
-        cited = _cited_refs(draft, assumptions, market_summary)
-        shown = [(i, f) for i, f in enumerate(findings, 1) if not cited or i in cited]
-        if findings and cited and len(shown) < len(findings):
-            story.append(RTLText(f"تُعرض المصادر المستشهد بها فقط ({len(shown)} من {len(findings)} مصدراً جُمعت).",
-                                 size=9, color=MUTED, space_after=4))
-        if findings:
-            for i, f in shown:
-                tag = "رسمي  ·  " if f.get("official") else ""
-                story.append(RTLText(f"[{i}]  {tag}{fix_mojibake(f.get('title', ''))}", size=9, font=FONT_MED,
-                                     color=HEAD, space_after=0))
-                story.append(RTLText(unquote(f.get("url", "")), size=7.5, color=MUTED, space_after=5, align="left"))
-        else:
-            story.append(RTLText("لم تُجمع مصادر بحث في هذا الملف.", size=10, color=MUTED))
-        story += [Spacer(1, 14), CondPageBreak(80),
-                  RTLText("ملحق ج: تقرير التدقيق والجودة", size=12.5, font=FONT_BOLD, color=HEAD, space_after=4)]
+                  RTLText("ملحق ب: تقرير التدقيق والجودة", size=12.5, font=FONT_BOLD, color=HEAD, space_after=4)]
         documented = sum(1 for a in assumptions if a.get("confidence") != "Low")
         official = sum(1 for f in findings if f.get("official"))
         story.append(kpi_cards([("فرضيات موثقة بمصدر", f"{documented} / {len(assumptions)}"),
