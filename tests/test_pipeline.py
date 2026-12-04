@@ -41,7 +41,8 @@ def test_full_pipeline_with_fake_market(env, monkeypatch):
 
     monkeypatch.setattr(bot, "MarketResearchAgent", FakeMarket)
     app, sent = _app()
-    bot.RUNNING.add(7)
+    from redis_cache import cache
+    assert cache.acquire_lock(7)
     asyncio.run(
         bot.run_new_project(
             app, 
@@ -56,10 +57,11 @@ def test_full_pipeline_with_fake_market(env, monkeypatch):
     )
 
     assert len(sent["docs"]) == 1                                # ملف الإكسيل أُرسل بنجاح
-    assert 7 not in bot.RUNNING                                  # القفل حُرر للمستخدم
+    assert cache.acquire_lock(7)                                 # القفل حُرر للمستخدم
+    cache.release_lock(7)
     assert (tmp / "costs.jsonl").exists()                        # التكلفة سُجلت فعلياً
     all_text = "\n".join(sent["msgs"])
-    assert "تقرير تكلفة" in all_text                             # وصل تقرير التكلفة للإدارة
+    assert "تقرير استهلاك وتكلفة" in all_text                             # وصل تقرير التكلفة للإدارة
     assert "presentation" in all_text or "skipped" in all_text   # العرض التقديمي تم تخطيه بوضوح لعدم وجود المفتاح
 
 
@@ -72,7 +74,8 @@ def test_pipeline_survives_market_failure(env, monkeypatch):
 
     monkeypatch.setattr(bot, "MarketResearchAgent", Boom)
     app, sent = _app()
-    bot.RUNNING.add(7)
+    from redis_cache import cache
+    assert cache.acquire_lock(7)
     asyncio.run(
         bot.run_new_project(
             app, 
@@ -86,5 +89,6 @@ def test_pipeline_survives_market_failure(env, monkeypatch):
         )
     )
     assert len(sent["docs"]) == 1                                # النموذج المالي يُسلَّم بالكامل رغم فشل السوق
-    assert 7 not in bot.RUNNING                                  # تحرير القفل
+    assert cache.acquire_lock(7)                                 # تحرير القفل
+    cache.release_lock(7)
     assert any("failed" in m for m in sent["msgs"])              # الفشل يظهر في السجلات وتقرير الإدارة بشفافية

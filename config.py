@@ -82,8 +82,8 @@ PRICES = {
     "perplexity_usd_per_call": _float("PERPLEXITY_USD_PER_CALL", 0.005),
     "llama_usd_per_page": _float("LLAMA_USD_PER_PAGE", 0.003),
     "gamma_usd_per_credit": _float("GAMMA_USD_PER_CREDIT", 0.0),
-    "llm_usd_per_mtok_in": _float("LLM_USD_PER_MTOK_IN", 3.0),
-    "llm_usd_per_mtok_out": _float("LLM_USD_PER_MTOK_OUT", 15.0),
+    "llm_usd_per_mtok_in": _float("LLM_USD_PER_MTOK_IN", 4.0),
+    "llm_usd_per_mtok_out": _float("LLM_USD_PER_MTOK_OUT", 20.0),
 }
 USD_TO_OMR = _float("USD_TO_OMR", 0.3845)
 
