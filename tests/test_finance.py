@@ -88,3 +88,9 @@ def test_excel_matches_python(scenario, key):
                 assert abs(xl - py) <= max(1e-6, 1e-6 * abs(py)), (scenario, k, xl, py)
         assert S["B18"].value == "ALL OK"
         assert S["B20"].value == sum(1 for a in items if a.confidence == "Low")
+
+
+def test_auto_estimate_phrases():
+    for text in ("تقدير آلي حسب معايير السوق", "غير محدد"):
+        val, note = parse_capital(text)
+        assert val is None and "تقدير" in note

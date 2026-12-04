@@ -303,10 +303,13 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
             m = fin.metrics
             payback = "أكثر من 5 سنوات" if m["payback"] is None else f"{m['payback']:.1f} سنة"
             irr_txt = "غير متاح" if m["irr_tv"] is None else f"{m['irr_tv']:.1%}"
+            irr5_txt = "غير متاح" if m["irr_explicit"] is None else f"{m['irr_explicit']:.1%}"
+            # نعرض المقياسين بوضوح: مع القيمة النهائية (استمرار المشروع بعد السنة 5) وبدونها
             caption = (
                 f"🏛 النموذج المالي التفاعلي: {data['project_idea']}\n"
-                f"• صافي القيمة الحالية (NPV): ${m['npv_explicit']:,.0f}\n"
-                f"• معدل العائد الداخلي (IRR): {irr_txt}\n"
+                f"• رأس المال: ${m['capex']:,.0f}\n"
+                f"• صافي القيمة الحالية شاملاً القيمة النهائية: ${m['npv_tv']:,.0f} | IRR: {irr_txt}\n"
+                f"• خلال 5 سنوات فقط (بلا قيمة نهائية): NPV ${m['npv_explicit']:,.0f} | IRR: {irr5_txt}\n"
                 f"• فترة الاسترداد المتوقعة: {payback}\n"
                 f"• الفرضيات الموثقة بمصدر: {fin.total_assumptions - fin.undocumented}/{fin.total_assumptions}"
             )
