@@ -39,7 +39,10 @@ DEFAULT_ORDER: List[str] = [
 ]
 # عمق التفكير لـ Claude: low | medium | high | xhigh | max
 CLAUDE_EFFORT = _env("CLAUDE_EFFORT", "high")
-DEFAULT_MAX_TOKENS = int(_env("LLM_MAX_TOKENS", "8000"))
+# مع Claude يُحتسب التفكير الداخلي ضمن max_tokens، لذا نعطيه سقفاً واسعاً (البث يمنع انتهاء المهلة).
+DEFAULT_MAX_TOKENS = int(_env("LLM_MAX_TOKENS", "32000"))
+# المزودون الآخرون يرفضون عادة سقوفاً أعلى من هذا
+OPENAI_COMPAT_MAX_TOKENS = int(_env("OPENAI_COMPAT_MAX_TOKENS", "8000"))
 
 
 class LLMGateway:
@@ -81,6 +84,8 @@ class LLMGateway:
 
         if res.stop_reason == "refusal":
             raise RuntimeError("رفض النموذج الطلب (refusal)")
+        if res.stop_reason == "max_tokens":
+            logger.warning("انقطع رد Claude عند حد max_tokens=%s؛ النص قد يكون ناقصاً", max_tokens)
         if tracker and res.usage:
             tracker.add_llm(res.usage.input_tokens or 0, res.usage.output_tokens or 0)
         return "".join(b.text for b in res.content if getattr(b, "type", "") == "text")
@@ -94,7 +99,7 @@ class LLMGateway:
             model=model,
             messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}],
             temperature=temperature,
-            max_tokens=max_tokens,
+            max_tokens=min(max_tokens, OPENAI_COMPAT_MAX_TOKENS),
         )
         if tracker and res.usage:
             tracker.add_llm(res.usage.prompt_tokens or 0, res.usage.completion_tokens or 0)

@@ -1,0 +1,163 @@
+"""
+country_data.py — بيانات الدولة من مصادر رسمية لتغذية فرضيات الاقتصاد الكلي في النموذج المالي.
+
+المصادر:
+  * البنك الدولي (World Bank Open Data API، مجاني وبلا مفتاح): التضخم، سعر فائدة الإقراض، نمو الناتج.
+  * جدول ضريبة دخل الشركات: معدلات قانونية عامة موثقة برابط مرجعي، وتبقى بثقة Medium
+    لأن الشريحة الفعلية تعتمد على حجم المنشأة وملكيتها ويجب التحقق منها لكل مشروع.
+
+كل قيمة تعود مع مصدرها وسنتها، ولا تُستخدم قيمة بلا مصدر.
+"""
+from __future__ import annotations
+
+import logging
+import os
+from functools import lru_cache
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
+
+logger = logging.getLogger("CastlixCountryData")
+
+WB_URL = "https://api.worldbank.org/v2/country/{iso3}/indicator/{ind}?format=json&mrnev=1"
+WB_PAGE = "https://data.worldbank.org/indicator/{ind}?locations={iso2}"
+
+# اسم الدولة (عربي/إنجليزي/مدن رئيسية) ← (ISO3, ISO2, الاسم العربي)
+_COUNTRIES: List[Tuple[Tuple[str, ...], str, str, str]] = [
+    (("عمان", "عُمان", "سلطنة", "oman", "مسقط", "muscat", "صحار", "صلالة", "نزوى", "الدقم"), "OMN", "OM", "سلطنة عُمان"),
+    (("السعودية", "المملكة العربية", "saudi", "ksa", "الرياض", "riyadh", "جدة", "jeddah", "الدمام", "مكة"), "SAU", "SA", "السعودية"),
+    (("الإمارات", "الامارات", "uae", "emirates", "دبي", "dubai", "أبوظبي", "ابوظبي", "abu dhabi", "الشارقة"), "ARE", "AE", "الإمارات"),
+    (("قطر", "qatar", "الدوحة", "doha"), "QAT", "QA", "قطر"),
+    (("الكويت", "kuwait"), "KWT", "KW", "الكويت"),
+    (("البحرين", "bahrain", "المنامة", "manama"), "BHR", "BH", "البحرين"),
+    (("مصر", "egypt", "القاهرة", "cairo", "الإسكندرية"), "EGY", "EG", "مصر"),
+    (("الأردن", "الاردن", "jordan", "عمّان"), "JOR", "JO", "الأردن"),
+    (("المغرب", "morocco", "الدار البيضاء", "الرباط"), "MAR", "MA", "المغرب"),
+    (("تونس", "tunisia"), "TUN", "TN", "تونس"),
+    (("الجزائر", "algeria"), "DZA", "DZ", "الجزائر"),
+    (("العراق", "iraq", "بغداد", "أربيل"), "IRQ", "IQ", "العراق"),
+    (("اليمن", "yemen"), "YEM", "YE", "اليمن"),
+    (("السودان", "sudan", "الخرطوم"), "SDN", "SD", "السودان"),
+    (("تشاد", "chad", "انجامينا"), "TCD", "TD", "تشاد"),
+    (("ليبيا", "libya"), "LBY", "LY", "ليبيا"),
+    (("لبنان", "lebanon", "بيروت"), "LBN", "LB", "لبنان"),
+    (("تركيا", "turkey", "türkiye", "اسطنبول"), "TUR", "TR", "تركيا"),
+    (("باكستان", "pakistan"), "PAK", "PK", "باكستان"),
+    (("الهند", "india"), "IND", "IN", "الهند"),
+]
+
+# ضريبة دخل الشركات (المعدل العام) — للتحقق: PwC Worldwide Tax Summaries
+TAX_SOURCE = "https://taxsummaries.pwc.com/{slug}/corporate/taxes-on-corporate-income"
+CORPORATE_TAX: Dict[str, Tuple[float, str, str]] = {
+    "OMN": (0.15, "oman", "15% (3% لبعض المنشآت الصغيرة المؤهلة)"),
+    "SAU": (0.20, "saudi-arabia", "20% على حصة الأجانب، والزكاة 2.5% على حصة السعوديين"),
+    "ARE": (0.09, "united-arab-emirates", "9% على الأرباح فوق 375,000 درهم"),
+    "QAT": (0.10, "qatar", "10% (الشركات المملوكة لقطريين معفاة غالباً)"),
+    "KWT": (0.15, "kuwait", "15% على الشركات الأجنبية"),
+    "BHR": (0.0, "bahrain", "0% عموماً، مع استثناءات قطاع النفط والشركات متعددة الجنسيات الكبيرة"),
+    "EGY": (0.225, "egypt", "22.5%"),
+    "JOR": (0.20, "jordan", "20% للقطاعات العامة"),
+}
+
+# نطاقات رسمية موثوقة لكل دولة تُستخدم في جولة البحث الرسمية
+OFFICIAL_DOMAINS: Dict[str, List[str]] = {
+    "OMN": ["ncsi.gov.om", "cbo.gov.om", "moci.gov.om", "invest.om", "data.gov.om"],
+    "SAU": ["stats.gov.sa", "sama.gov.sa", "misa.gov.sa", "mc.gov.sa", "monshaat.gov.sa"],
+    "ARE": ["fcsc.gov.ae", "centralbank.ae", "economy.gov.ae", "dsc.gov.ae", "scad.gov.ae"],
+    "QAT": ["npc.qa", "psa.gov.qa", "qcb.gov.qa", "moci.gov.qa"],
+    "KWT": ["csb.gov.kw", "cbk.gov.kw", "kdipa.gov.kw"],
+    "BHR": ["data.gov.bh", "cbb.gov.bh", "moic.gov.bh"],
+    "EGY": ["capmas.gov.eg", "cbe.org.eg", "gafi.gov.eg"],
+    "JOR": ["dos.gov.jo", "cbj.gov.jo"],
+}
+GLOBAL_DOMAINS = ["worldbank.org", "imf.org", "comtrade.un.org", "fao.org", "unido.org", "oecd.org"]
+
+INDICATORS = {
+    "inflation": ("FP.CPI.TOTL.ZG", "التضخم (أسعار المستهلك، %)"),
+    "lending_rate": ("FR.INR.LEND", "سعر فائدة الإقراض (%)"),
+    "gdp_growth": ("NY.GDP.MKTP.KD.ZG", "نمو الناتج المحلي الحقيقي (%)"),
+}
+
+
+def resolve_country(location: str) -> Optional[Dict[str, str]]:
+    """يحدد الدولة من نص الموقع الحر. يعيد None إن لم يتعرف عليها."""
+    low = (location or "").lower()
+    for names, iso3, iso2, name_ar in _COUNTRIES:
+        if any(n in low for n in names):
+            return {"iso3": iso3, "iso2": iso2, "name_ar": name_ar}
+    return None
+
+
+@lru_cache(maxsize=256)
+def _wb_value(iso3: str, indicator: str) -> Optional[Tuple[float, str]]:
+    if os.getenv("CASTLIX_OFFLINE") == "1":
+        return None
+    try:
+        r = requests.get(WB_URL.format(iso3=iso3, ind=indicator), timeout=10)
+        r.raise_for_status()
+        data = r.json()
+        rows = data[1] if isinstance(data, list) and len(data) > 1 and data[1] else []
+        for row in rows:
+            if row.get("value") is not None:
+                return float(row["value"]), str(row.get("date", ""))
+    except (requests.RequestException, ValueError, KeyError, IndexError) as exc:
+        logger.warning("تعذر جلب %s لـ %s من البنك الدولي: %s", indicator, iso3, exc)
+    return None
+
+
+def macro_indicators(location: str) -> Dict[str, Any]:
+    """مؤشرات الاقتصاد الكلي الرسمية للدولة مع مصدر وسنة كل قيمة."""
+    c = resolve_country(location)
+    if not c:
+        return {"country": None, "values": {}}
+    values: Dict[str, Dict[str, Any]] = {}
+    for key, (ind, label) in INDICATORS.items():
+        got = _wb_value(c["iso3"], ind)
+        if got:
+            val, year = got
+            values[key] = {
+                "value": val / 100.0,
+                "year": year,
+                "label": label,
+                "source": f"البنك الدولي، {label}، {c['name_ar']} {year}: "
+                          + WB_PAGE.format(ind=ind, iso2=c["iso2"]),
+            }
+    return {"country": c, "values": values}
+
+
+def _clamp(v: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, v))
+
+
+def macro_overrides(location: str) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
+    """
+    يحوّل بيانات الدولة الرسمية إلى overrides لسجل الفرضيات في finance.py.
+    يعيد (overrides, ملاحظات).
+    """
+    notes: List[str] = []
+    data = macro_indicators(location)
+    c = data["country"]
+    if not c:
+        notes.append(f"لم يُتعرَّف على الدولة من «{location}»؛ بقيت فرضيات الاقتصاد الكلي افتراضية.")
+        return {}, notes
+
+    ov: Dict[str, Dict[str, Any]] = {}
+    v = data["values"]
+    if "inflation" in v:
+        infl = _clamp(v["inflation"]["value"], 0.0, 0.5)
+        ov["inflation"] = {"base": infl, "down": infl + 0.015, "up": max(0.0, infl - 0.005),
+                           "source": v["inflation"]["source"], "confidence": "High"}
+    if "lending_rate" in v:
+        rate = _clamp(v["lending_rate"]["value"], 0.0, 0.6)
+        ov["interest"] = {"base": rate, "down": rate + 0.015, "up": max(0.0, rate - 0.005),
+                          "source": v["lending_rate"]["source"], "confidence": "High"}
+    if c["iso3"] in CORPORATE_TAX:
+        rate, slug, note = CORPORATE_TAX[c["iso3"]]
+        ov["tax"] = {"base": rate, "down": rate, "up": rate,
+                     "source": f"ضريبة دخل الشركات في {c['name_ar']}: {note}. "
+                               + TAX_SOURCE.format(slug=slug),
+                     "confidence": "Medium"}
+    missing = [k for k in ("inflation", "interest", "tax") if k not in ov]
+    if missing:
+        notes.append(f"بيانات رسمية غير متاحة لـ {c['name_ar']}: {', '.join(missing)} (بقيت افتراضية).")
+    return ov, notes

@@ -15,6 +15,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(config, "COST_LOG_PATH", str(tmp_path / "costs.jsonl"))
     monkeypatch.setattr(config, "TAVILY_API_KEY", "t")
     monkeypatch.setattr(config, "GAMMA_API_KEY", None)
+    monkeypatch.setenv("CASTLIX_OFFLINE", "1")
     return importlib.reload(bot), config, tmp_path
 
 
