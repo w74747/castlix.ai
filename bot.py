@@ -37,11 +37,13 @@ from agents.chat_orchestrator import ChatOrchestrator
 from agents.finance import FinancialModelingAgent, parse_capital
 from agents.market import MarketResearchAgent
 from agents.presentation import PresentationAgent
+from agents.study_team import StudyTeam
 from database import Project, InvoiceRecord, SessionLocal, init_db
 from redis_cache import cache
 from utils.cost_tracker import CostTracker
 from utils.doc_parser import DocParseError, parse_financial_document
 from utils.invoice_generator import InvoiceGenerator
+from utils.report_builder import build_feasibility_docx
 from utils.telegram_text import esc, safe_send
 
 logging.basicConfig(
@@ -54,8 +56,8 @@ for _noisy in ("httpx", "httpcore", "telegram.request"):
 
 logger = logging.getLogger("CastlixEngine")
 
-# مهلة قفل الدراسة: يجب أن تتجاوز أطول مسار متوقع (بحث + نموذج + Gamma حتى 300 ثانية)
-PIPELINE_LOCK_SECONDS = 900
+# مهلة قفل الدراسة: يجب أن تتجاوز أطول مسار متوقع (بحث + فريق الوكلاء + Gamma حتى 300 ثانية)
+PIPELINE_LOCK_SECONDS = 1800
 
 (
     CHOOSE_TRACK,
@@ -247,6 +249,22 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
         else:
             tracker.stage("market", "skipped: TAVILY_API_KEY")
 
+        # 1-ب. وكيل التخطيط + جولة بحث تكميلية بالاستعلامات التي يحددها
+        team = StudyTeam()
+        plan: Dict[str, Any] = {}
+        if team.gateway.available_any():
+            await safe_send(bot, chat_id, "🧭 وكيل التخطيط يحدد محاور الدراسة وفجوات البيانات...")
+            plan = await asyncio.to_thread(team.plan, data["project_idea"], data["location"], data.get("capital", ""), tracker)
+            extra_q = [q for q in (plan.get("search_queries") or []) if isinstance(q, str)][:6]
+            if extra_q and config.TAVILY_API_KEY:
+                try:
+                    extra = await asyncio.to_thread(MarketResearchAgent().supplementary_search, extra_q, market.get("findings") or [], tracker)
+                    market["findings"] = (market.get("findings") or []) + extra
+                    tracker.stage("planner", f"ok: +{len(extra)} مصدر")
+                except Exception as exc:
+                    logger.exception("supplementary search error")
+                    tracker.stage("planner", f"failed: {type(exc).__name__}")
+
         # 2. استخراج الفرضيات من البحث وبيانات الدولة الرسمية (لا رقم بلا مصدر)
         overrides: Dict[str, Dict[str, Any]] = {}
         await safe_send(bot, chat_id, "🧮 جاري استخراج فرضيات النموذج من نتائج البحث والمصادر الرسمية...")
@@ -300,6 +318,40 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
             tracker.stage("finance", f"failed: {type(exc).__name__}")
             project_status = "failed"
             await safe_send(bot, chat_id, "❌ تعذّر بناء النموذج المالي. تم إشعار الإدارة الفنية.")
+
+        # 3-ب. فريق الوكلاء يكتب تقرير دراسة الجدوى الكامل ويدققه
+        if fin and team.gateway.available_any():
+            await safe_send(bot, chat_id, "📚 بدأ فريق الوكلاء كتابة تقرير دراسة الجدوى الكامل (قد يستغرق عدة دقائق)...")
+            loop = asyncio.get_running_loop()
+
+            def _progress(msg: str) -> None:
+                asyncio.run_coroutine_threadsafe(safe_send(bot, chat_id, msg), loop)
+
+            try:
+                wacc = next((a["base"] for a in fin.assumptions if a["key"] == "wacc"), None)
+                findings = market.get("findings") or []
+                draft = await asyncio.to_thread(
+                    team.run, data["project_idea"], data["location"], data.get("capital", ""), findings,
+                    fin.metrics, fin.scenarios, fin.tornado, fin.undocumented, fin.total_assumptions, wacc,
+                    tracker, plan or None, _progress,
+                )
+                docx_bytes = await asyncio.to_thread(
+                    build_feasibility_docx, data["project_idea"], data["location"], data.get("capital", ""),
+                    draft, fin.metrics, fin.scenarios, fin.tornado, fin.assumptions, findings, market_html,
+                )
+                rbuf = BytesIO(docx_bytes)
+                rbuf.name = "Castlix_Feasibility_Study.docx"
+                await bot.send_document(
+                    chat_id=chat_id, document=rbuf,
+                    caption=f"📘 تقرير دراسة الجدوى الكامل — التوصية: {draft.recommendation['verdict']}"[:1000],
+                )
+                tracker.stage("report", f"ok: {draft.recommendation['code']}, {len(draft.qa_notes)} ملاحظة تدقيق")
+            except Exception as exc:
+                logger.exception("report error")
+                tracker.stage("report", f"failed: {type(exc).__name__}")
+                await safe_send(bot, chat_id, "⚠️ تعذّر إكمال تقرير الدراسة الكامل؛ النموذج المالي مرفق أعلاه.")
+        else:
+            tracker.stage("report", "skipped: لا يوجد مفتاح نموذج لغوي")
 
         # 4. العرض الاستثماري للشركاء (Pitch Deck)
         if fin and config.GAMMA_API_KEY:

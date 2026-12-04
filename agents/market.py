@@ -102,6 +102,22 @@ class MarketResearchAgent:
             logger.error(f"خطأ أثناء استعلام Tavily عن «{query[:40]}»: {exc}")
             return {"results": []}
 
+    def supplementary_search(
+        self, queries: List[str], existing: List[Dict[str, Any]], tracker=None
+    ) -> List[Dict[str, Any]]:
+        """بحث تكميلي باستعلامات وكيل التخطيط؛ يعيد المقتطفات الجديدة فقط (بلا تكرار روابط)."""
+        seen = {f["url"] for f in existing}
+        out: List[Dict[str, Any]] = []
+        for q in queries:
+            for r in self._execute_search(q, tracker=tracker)["results"]:
+                if r["url"] in seen:
+                    continue
+                seen.add(r["url"])
+                host = r["url"].split("/")[2] if "://" in r["url"] else ""
+                out.append({**r, "topic": "planner", "official": host.endswith(".gov") or ".gov." in host
+                            or any(host.endswith(d) for d in GLOBAL_DOMAINS)})
+        return out
+
     def conduct_research(
         self,
         project_idea: str,
