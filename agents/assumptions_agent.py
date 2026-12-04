@@ -163,7 +163,7 @@ class AssumptionExtractor:
         )
         try:
             raw = self.gateway.generate_with_failover(prompt=prompt, system_prompt=SYSTEM_PROMPT,
-                                                      tracker=tracker, max_tokens=6000)
+                                                      tracker=tracker)
             data = _parse_json(raw)
         except Exception as exc:  # noqa: BLE001
             logger.error("فشل استخراج الفرضيات: %s", exc)

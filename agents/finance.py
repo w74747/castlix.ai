@@ -108,7 +108,7 @@ def parse_capital(text: Optional[str]) -> Tuple[Optional[float], str]:
         return None, "لم يُحدَّد رأس المال"
     t = text.strip().translate(str.maketrans("٠١٢٣٤٥٦٧٨٩٬٫،", "0123456789,.,"))
     low = t.lower()
-    if any(w in low for w in ("ابحث", "لا أعلم", "لا اعلم", "search")):
+    if any(w in low for w in ("ابحث", "لا أعلم", "لا اعلم", "search", "تقدير", "غير محدد", "آلي", "estimate")):
         return None, "طُلب من النظام تقدير رأس المال"
     m = re.search(r"(\d[\d,]*\.?\d*)", t)
     if not m:
