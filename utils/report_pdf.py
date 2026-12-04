@@ -714,8 +714,15 @@ class _Doc(BaseDocTemplate):
             x = right - i * cw
             draw_rtl(c, lab, x, y + 16, FONT_BOLD, 7.5, GOLD)
             vc = VERDICT_COLORS.get(m["code"], (HEAD, None))[0] if lab == "قراءة المؤشرات" else HEAD
-            txt = val if len(val) <= 30 else val[:29] + "…"
-            draw_rtl(c, txt, x, y, FONT_BOLD, 10, vc)
+            # القيمة تلتف داخل عمودها (سطران كحد أقصى) فلا تتداخل مع العمود المجاور
+            lines = _wrap(_tokens(clean(val), FONT_BOLD, FONT_BOLD, 10, vc), cw - 12)
+            if len(lines) > 2:
+                last = lines[1]
+                while last and _line_width(last + [_Tok("…", FONT_BOLD, 10, vc)]) > cw - 12:
+                    last = last[:-1]
+                lines = [lines[0], last + [_Tok("…", FONT_BOLD, 10, vc)]]
+            for k, line in enumerate(lines):
+                _draw_line(c, line, x, y - k * 13)
 
         # إخلاء المسؤولية
         y = 92
