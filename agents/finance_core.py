@@ -215,3 +215,119 @@ def tornado(p: Params, delta: float = 0.10) -> List[Dict]:
         out.append({"label": label, "low": lo, "high": hi, "base": base, "swing": abs(hi - lo)})
     out.sort(key=lambda r: r["swing"], reverse=True)
     return out
+
+
+# ---------------------------------------------------------------------------
+# الحساسية العكسية: كم يجب أن يتغير الافتراض حتى يتغير المؤشر بنسبة محددة؟
+# ---------------------------------------------------------------------------
+# (المفتاح، الاسم، طريقة التغيير): "mult" تغيير نسبي، "pts" إزاحة بالنقاط المئوية (معدل الخصم)
+REVERSE_VARS = [
+    ("price", "سعر البيع", "mult"),
+    ("volume", "حجم المبيعات", "mult"),
+    ("var_cost", "التكلفة المتغيرة للوحدة", "mult"),
+    ("fixed", "المصروفات الثابتة", "mult"),
+    ("capex", "النفقات الرأسمالية", "mult"),
+    ("wacc", "معدل الخصم", "pts"),
+]
+
+
+def _apply(p: Params, key: str, c: float) -> Params:
+    if key == "wacc":
+        return scale(p, wacc_shift=c)
+    return scale(p, **{key: 1.0 + c})
+
+
+def _base_value(p: Params, key: str) -> float:
+    return {"price": p.price, "volume": p.capacity * p.util_y1, "var_cost": p.var_cost,
+            "fixed": p.fixed_opex, "capex": p.capex, "wacc": p.wacc}[key]
+
+
+def _solve(f, target: float, sign: int, limit: float, steps: int = 300) -> Optional[float]:
+    """أصغر تغيير c في الاتجاه sign (حتى limit) يبلغ عنده f(c) القيمة target. None إن لم يبلغها."""
+    f0 = f(0.0)
+    if f0 is None:
+        return None
+    prev_c, prev_v = 0.0, f0
+    for k in range(1, steps + 1):
+        c = sign * limit * k / steps
+        v = f(c)
+        if v is None:
+            return None
+        if (prev_v - target) * (v - target) <= 0:
+            lo, hi, vlo = prev_c, c, prev_v
+            for _ in range(60):
+                mid = (lo + hi) / 2
+                vm = f(mid)
+                if vm is None:
+                    return None
+                if (vlo - target) * (vm - target) <= 0:
+                    hi = mid
+                else:
+                    lo, vlo = mid, vm
+            return (lo + hi) / 2
+        prev_c, prev_v = c, v
+    return None
+
+
+def reverse_sensitivity(p: Params, top: int = 3, drop: float = 0.30) -> List[Dict]:
+    """لأهم `top` افتراضات (بأثرها على NPV): التغير اللازم في الافتراض حتى ينخفض NPV أو IRR بنسبة `drop`،
+    والتغير الذي يصل عنده NPV إلى الصفر (نقطة التعادل). إن كان NPV الأساس غير موجب يُحسب التغير اللازم
+    في الاتجاه المعاكس لبلوغ الصفر."""
+    base = run_model(p)["metrics"]
+    npv0, irr0 = base["npv_tv"], base["irr_tv"]
+    ranked = []
+    for key, label, kind in REVERSE_VARS:
+        d = 0.01 if kind == "pts" else 0.10
+        lo = run_model(_apply(p, key, -d))["metrics"]["npv_tv"]
+        hi = run_model(_apply(p, key, +d))["metrics"]["npv_tv"]
+        ranked.append((abs(hi - lo), key, label, kind, -1 if lo < hi else 1))
+    ranked.sort(reverse=True)
+
+    out = []
+    for swing, key, label, kind, adverse in ranked[:top]:
+        if kind == "pts":
+            limit = 0.40 if adverse > 0 else max(0.0, p.wacc - p.terminal_g - 0.0005)
+        else:
+            limit = 0.99 if adverse < 0 else 9.0
+
+        def npv(c, key=key):
+            return run_model(_apply(p, key, c))["metrics"]["npv_tv"]
+
+        def irr_(c, key=key):
+            return run_model(_apply(p, key, c))["metrics"]["irr_tv"]
+
+        row: Dict = {"key": key, "label": label, "kind": kind, "base_value": _base_value(p, key),
+                     "adverse": "up" if adverse > 0 else "down", "swing": swing,
+                     "npv_drop": None, "irr_drop": None, "npv_zero": None, "npv_negative": npv0 <= 0}
+        if npv0 > 0:
+            row["npv_drop"] = _solve(npv, npv0 * (1 - drop), adverse, limit)
+            row["npv_zero"] = _solve(npv, 0.0, adverse, limit)
+        else:  # المشروع سالب أصلاً: كم يلزم من تحسن لبلوغ التعادل؟
+            fav_limit = (max(0.0, p.wacc - p.terminal_g - 0.0005) if adverse > 0 else 0.40) if kind == "pts" \
+                else (0.99 if adverse > 0 else 9.0)
+            row["npv_zero"] = _solve(npv, 0.0, -adverse, fav_limit)
+        if irr0 is not None and irr0 > 0:
+            row["irr_drop"] = _solve(irr_, irr0 * (1 - drop), adverse, limit)
+        for k in ("npv_drop", "irr_drop", "npv_zero"):
+            c = row[k]
+            row[k + "_value"] = None if c is None else (
+                row["base_value"] + c if kind == "pts" else row["base_value"] * (1 + c))
+        out.append(row)
+    return out
+
+
+def describe_reverse(r: Dict, which: str = "npv_drop", drop: float = 0.30) -> str:
+    """جملة عربية تشرح نتيجة صف واحد من الحساسية العكسية."""
+    c = r.get(which)
+    target = {"npv_drop": f"ينخفض صافي القيمة الحالية {drop:.0%}", "irr_drop": f"ينخفض معدل العائد الداخلي {drop:.0%}",
+              "npv_zero": "يصل صافي القيمة الحالية إلى الصفر"}[which]
+    if r.get("npv_negative") and which == "npv_zero":
+        target = "يرتفع صافي القيمة الحالية إلى الصفر"
+    if c is None:
+        return f"لا {target} بأي تغيّر معقول في {r['label']}"
+    if r["kind"] == "pts":
+        mag = f"{abs(c) * 100:.1f} نقطة مئوية"
+    else:
+        mag = f"{abs(c):.0%}" if abs(c) >= 0.01 else f"{abs(c):.1%}"
+    verb = ("ارتفاع" if c > 0 else "انخفاض")
+    return f"يكفي {verb} {r['label']} بمقدار {mag} حتى {target}"

@@ -21,16 +21,22 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
+from agents.finance_core import describe_reverse
 from utils.damodaran import INDUSTRIES
 from utils.llm_gateway import LLMGateway
 
 logger = logging.getLogger("CastlixStudyTeam")
 
 COMMON_RULES = """قواعد إلزامية:
-- اكتب بالعربية الفصحى بأسلوب بيوت الخبرة: الجملة الأولى في كل فقرة هي الاستنتاج، ثم الدليل.
-- كل رقم أو حقيقة من البحث تتبعها إحالة لرقم المقتطف بين قوسين مربعين مثل [4]. لا تُحِل إلى رقم غير موجود.
+- اكتب بالعربية الفصحى بأسلوب بيوت الخبرة: كل فقرة تبدأ بالاستنتاج ثم الدليل.
+- فرّق دائماً بين الحقيقة والاستنتاج:
+  * الحقيقة رقم أو معلومة وردت في مقتطف، وتتبعها إحالة لرقم المقتطف بين قوسين مربعين مثل [4]. لا تُحِل إلى رقم غير موجود.
+  * الاستنتاج تفسيرك أو حكمك أو ربطك بين الحقائق: ابدأ جملته بكلمة «استنتاج:» حرفياً (مثل: «استنتاج: الطلب المحلي وحده لا يكفي لتشغيل الطاقة كاملة.»).
+    لا يحمل الاستنتاج رقماً جديداً لم يرد في المقتطفات أو في مؤشرات النموذج المالي.
+- ما لا تجده في المقتطفات من أرقام أو معلومات اكتب عنه «تعذّر التحقق» مع تحديد ما الذي تعذّر التحقق منه
+  (مثل: «حجم السوق المحلي للمنتج: تعذّر التحقق، فلا يوجد رقم رسمي في المصادر المتاحة.»).
+  لا تملأ الفراغ برقم تقديري أو نطاق تخميني أو متوسط عالمي، ولا تخترع أسماء شركات أو جهات أو قوانين.
 - المقتطفات الموسومة «(ملف من العميل)» معلومات قدّمها صاحب المشروع من ملفاته: اعتمدها وأحِل إليها كبقية المقتطفات، واذكر أنها من ملف العميل عند عرض أرقامها، وإن تعارضت مع البحث فاعرض الرقمين وأشر للتعارض.
-- لا تخترع أرقاماً أو أسماء شركات أو جهات أو قوانين. ما لا تجده في المقتطفات اكتبه: "يتطلب تحققاً ميدانياً".
 - الأرقام المالية (NPV، IRR، الإيرادات...) تُؤخذ حصراً من كتلة "مؤشرات النموذج المالي" دون تعديل.
 - هذا ملف جمع وترتيب بيانات مبدئية، لا دراسة جدوى: لا تستخدم عبارات «دراسة جدوى» أو «مجدٍ» أو «نوصي بالاستثمار»، ولا تقدّم توصية استثمارية. اعرض البيانات وما تشير إليه وما يحتاج تحققاً.
 - التنسيق: فقرات قصيرة، و"### " للعناوين الفرعية، و"- " للنقاط. بلا جداول Markdown وبلا رموز تعبيرية."""
@@ -84,14 +90,24 @@ refs أرقام المقتطفات الداعمة إن وجدت."""
 
 AUDITOR_PROMPT = """أنت مدقق جودة مستقل. راجع أقسام ملف بيانات المشروع بعين ناقدة.
 ابحث عن: أرقام بلا إحالة أو بإحالة لا تدعمها، تناقض بين الأقسام، تناقض مع مؤشرات النموذج المالي،
-ادعاءات مبالغ فيها، أي وصف للملف بأنه دراسة جدوى أو أي توصية استثمارية، وأسئلة جوهرية لم يُجب عنها.
+ادعاءات مبالغ فيها، استنتاجات غير موسومة بـ«استنتاج:» تُعرض كأنها حقائق،
+أرقام تقديرية ملأت فراغاً كان يجب أن يُكتب عنه «تعذّر التحقق»، أي وصف للملف بأنه دراسة جدوى أو أي توصية استثمارية، وأسئلة جوهرية لم يُجب عنها.
 أجب بـ JSON فقط: {"issues": [{"section": "market|technical|legal|hr|financial", "severity": "high|medium|low",
 "issue": "وصف محدد", "fix": "التصحيح المطلوب"}]}. إن لم توجد ملاحظات جوهرية أعد قائمة فارغة."""
 
 EXEC_PROMPT = """أنت محلل بيانات تكتب ملخص ملف بيانات مشروع مبدئية: الأهم أولاً.
 قراءة المؤشرات محسوبة مسبقاً وتُعطى لك؛ لا تغيّرها، بل اعرض ما تقوله البيانات في 3 إلى 5 نقاط مدعومة بالأرقام والإحالات،
-ثم أهم البيانات التي تحتاج تحققاً، ثم البيانات الناقصة المقترح جمعها لاستكمال الدراسة لاحقاً. 250 إلى 400 كلمة.
+ثم أهم ما تكشفه الحساسية العكسية (أي افتراض يكفي تغيّر صغير فيه لتغيير النتيجة)، ثم أهم البيانات التي تحتاج تحققاً. 250 إلى 400 كلمة.
 لا تصف الملف بأنه دراسة جدوى، ولا تقدّم توصية بالاستثمار أو عدمه."""
+
+
+MISSING_PROMPT = """أنت محلل يحدد حدود ملف بيانات المشروع: ما المعلومات غير المتاحة التي لو عُرفت قد تغيّر النتيجة؟
+اعتمد على: الفرضيات منخفضة ومتوسطة الثقة، والحساسية العكسية (أي افتراض يكفي تغيّر صغير فيه لتغيير صافي القيمة الحالية)،
+والمواضع التي كتب فيها الفريق «تعذّر التحقق»، والأسئلة الجوهرية التي لم تُجب.
+اختر من 4 إلى 8 معلومات، الأهم أولاً (الأكثر قدرة على تغيير النتيجة). لا تكرر المعلومة نفسها بصيغتين، ولا تضع أرقاماً تقديرية.
+أجب بـ JSON فقط: {"items": [{"item": "المعلومة الناقصة بدقة", "impact": "مرتفع|متوسط|منخفض",
+"why": "كيف قد تغيّر النتيجة، مع ذكر الافتراض المتأثر ونتيجة الحساسية العكسية إن انطبقت",
+"how": "كيف ومن أين يمكن الحصول عليها"}]}"""
 
 
 def _json(raw: str) -> Dict[str, Any]:
@@ -108,7 +124,8 @@ def _fmt_pct(v: Optional[float]) -> str:
 
 
 def metrics_block(metrics: Dict[str, Any], scenarios: Dict[str, Dict[str, Any]],
-                  tornado: List[Dict[str, Any]], undocumented: int, total: int, wacc: Optional[float]) -> str:
+                  tornado: List[Dict[str, Any]], undocumented: int, total: int, wacc: Optional[float],
+                  reverse: Optional[List[Dict[str, Any]]] = None) -> str:
     """نص ثابت بمؤشرات النموذج يُعطى لكل الوكلاء كمصدر وحيد للأرقام المالية."""
     pb = metrics.get("payback")
     lines = [
@@ -142,6 +159,12 @@ def metrics_block(metrics: Dict[str, Any], scenarios: Dict[str, Dict[str, Any]],
     if tornado:
         top = "، ".join(t["label"] for t in tornado[:3])
         lines.append(f"- أكثر المتغيرات تأثيراً على NPV (Tornado ±10%): {top}")
+    if reverse:
+        lines.append("- الحساسية العكسية (التغير اللازم في الافتراض مع ثبات البقية):")
+        for r in reverse:
+            parts = [describe_reverse(r, "npv_zero")] if r.get("npv_negative") else \
+                [describe_reverse(r, "npv_drop"), describe_reverse(r, "irr_drop"), describe_reverse(r, "npv_zero")]
+            lines.append("  " + "؛ ".join(parts) + ".")
     return "\n".join(lines)
 
 
@@ -186,6 +209,41 @@ class StudyDraft:
     executive: str
     recommendation: Dict[str, str]
     qa_notes: List[str] = field(default_factory=list)
+    missing_info: List[Dict[str, Any]] = field(default_factory=list)   # المعلومات الناقصة التي قد تغيّر النتيجة
+
+
+_UNVERIFIED = re.compile(r"تعذ[ّ]?ر التحقق")
+_CONCLUSION = re.compile(r"استنتاج\s*:")
+
+
+def unverified_sentences(sections: Dict[str, str], limit: int = 20) -> List[str]:
+    """الجمل التي كتب فيها الفريق «تعذّر التحقق»، لتغذية قسم المعلومات الناقصة."""
+    out: List[str] = []
+    for k, text in sections.items():
+        for sent in re.split(r"(?<=[.!؟\n])\s+", text or ""):
+            if _UNVERIFIED.search(sent):
+                out.append(f"({SECTIONS.get(k, {}).get('title', k)}) {sent.strip().lstrip('-•* ')[:300]}")
+    return out[:limit]
+
+
+def fallback_missing(assumptions: List[Dict[str, Any]], reverse: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """قائمة احتياطية بلا نموذج لغوي: الافتراضات الأعلى أثراً التي لم تُوثق بمصدر رسمي."""
+    key_map = {"volume": ("capacity", "util_y1"), "fixed": ("fixed_opex",)}
+    by_key = {a.get("key"): a for a in assumptions or []}
+    items: List[Dict[str, Any]] = []
+    for r in reverse or []:
+        for k in key_map.get(r["key"], (r["key"],)):
+            a = by_key.get(k)
+            if a and a.get("confidence") in ("Low", "Medium"):
+                items.append({"item": f"قيمة موثقة لـ«{a.get('label', k)}»", "impact": "مرتفع",
+                              "why": describe_reverse(r, "npv_zero") + "، والقيمة الحالية ثقتها "
+                                     + {"Low": "منخفضة", "Medium": "متوسطة"}[a["confidence"]] + ".",
+                              "how": "عروض أسعار أو بيانات رسمية أو ملف من العميل."})
+    for a in assumptions or []:
+        if a.get("confidence") == "Low" and not any(a.get("label", "") in i["item"] for i in items):
+            items.append({"item": f"قيمة موثقة لـ«{a.get('label', '')}»", "impact": "متوسط",
+                          "why": "الافتراض الحالي تقدير بلا مصدر.", "how": "مصدر رسمي أو بيانات من العميل."})
+    return items[:8]
 
 
 class StudyTeam:
@@ -241,6 +299,27 @@ class StudyTeam:
             logger.warning("تعذر تحليل المخاطر: %s", exc)
             return []
 
+    def _missing(self, ctx: Dict[str, Any], sections: Dict[str, str], tracker) -> List[Dict[str, Any]]:
+        weak = [a for a in ctx.get("assumptions") or [] if a.get("confidence") in ("Low", "Medium")]
+        weak_txt = "\n".join(f"- {a.get('label')}: {a.get('base')} {a.get('unit', '')} (ثقة {a.get('confidence')}، "
+                             f"المصدر: {a.get('source') or 'بلا مصدر'})" for a in weak) or "لا يوجد."
+        unv = "\n".join(f"- {s}" for s in unverified_sentences(sections)) or "لا يوجد."
+        questions = "\n".join(f"- {q}" for qs in (ctx["plan"].get("key_questions") or {}).values()
+                              for q in (qs or [])) or "لا يوجد."
+        try:
+            data = _json(self._ask(MISSING_PROMPT,
+                                   f"المشروع: {ctx['project']} | {ctx['location']}\n\n"
+                                   f"مؤشرات النموذج والحساسية العكسية:\n{ctx['metrics_block']}\n\n"
+                                   f"الفرضيات منخفضة ومتوسطة الثقة:\n{weak_txt}\n\n"
+                                   f"مواضع «تعذّر التحقق» في الأقسام:\n{unv}\n\n"
+                                   f"أسئلة المخطط الجوهرية:\n{questions}", tracker))
+            items = [i for i in data.get("items", []) if isinstance(i, dict) and i.get("item")]
+            if items:
+                return items[:8]
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("تعذر حصر المعلومات الناقصة: %s", exc)
+        return fallback_missing(ctx.get("assumptions") or [], ctx.get("reverse") or [])
+
     def _audit(self, ctx: Dict[str, Any], sections: Dict[str, str], tracker) -> List[Dict[str, Any]]:
         body = "\n\n".join(f"=== {k}: {SECTIONS[k]['title']} ===\n{v}" for k, v in sections.items())
         try:
@@ -268,13 +347,17 @@ class StudyTeam:
         tracker=None,
         plan: Optional[Dict[str, Any]] = None,
         progress: Optional[Callable[[str], None]] = None,
+        reverse: Optional[List[Dict[str, Any]]] = None,
+        assumptions: Optional[List[Dict[str, Any]]] = None,
     ) -> StudyDraft:
         say = progress or (lambda _m: None)
         plan = plan or self.plan(project, location, capital, tracker)
         ctx = {
             "project": project, "location": location, "plan": plan,
             "snippets": self.snippets(findings), "n_sources": len(findings),
-            "metrics_block": metrics_block(fin_metrics, scenarios, tornado, undocumented, total_assumptions, wacc),
+            "metrics_block": metrics_block(fin_metrics, scenarios, tornado, undocumented, total_assumptions, wacc,
+                                           reverse),
+            "reverse": reverse or [], "assumptions": assumptions or [],
         }
 
         say("✍️ فريق الوكلاء المتخصصين يكتب أقسام الدراسة...")
@@ -312,6 +395,13 @@ class StudyTeam:
             n_cites = len(_CITE.findall(v))
             if k != "financial" and n_cites == 0 and findings:
                 qa_notes.append(f"تنبيه: قسم «{SECTIONS[k]['title']}» بلا أي إحالة لمصدر؛ يُقرأ كتحليل غير موثق.")
+        n_concl = sum(len(_CONCLUSION.findall(v)) for v in sections.values())
+        n_unv = sum(len(_UNVERIFIED.findall(v)) for v in sections.values())
+        qa_notes.append(f"وُسم {n_concl} استنتاجاً بكلمة «استنتاج» تمييزاً لها عن الحقائق الموثقة، "
+                        f"وكُتب «تعذّر التحقق» في {n_unv} موضعاً بدل ملء الفراغ برقم تقديري.")
+
+        say("🧩 حصر المعلومات الناقصة التي قد تغيّر النتيجة...")
+        missing = self._missing(ctx, sections, tracker)
 
         rec = recommend(fin_metrics, wacc, undocumented, total_assumptions)
         say("🧾 كتابة الملخص التنفيذي...")
@@ -329,4 +419,4 @@ class StudyTeam:
             executive = f"قراءة المؤشرات: {rec['verdict']}. {rec['conditions']}"
 
         return StudyDraft(plan=plan, sections=sections, risks=risks, executive=executive,
-                          recommendation=rec, qa_notes=qa_notes)
+                          recommendation=rec, qa_notes=qa_notes, missing_info=missing)
