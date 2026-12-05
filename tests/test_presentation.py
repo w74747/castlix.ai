@@ -65,3 +65,22 @@ def test_slides_kinds():
     kinds = [s["kind"] for s in slides]
     assert kinds[0] == "cover" and kinds[1] == "verdict" and kinds[-1] == "closing"
     assert "financial" in kinds and "tornado" in kinds
+
+
+def test_pptx_uses_and_embeds_pdf_font():
+    """العرض بخط Tajawal نفسه المستخدم في PDF، والخط مضمّن (EOT) فيظهر على أي جهاز."""
+    import struct
+    import zipfile
+    fin = FinancialModelingAgent().generate_financial_model("مصنع", "صحار", "1 مليون دولار")
+    deck = build_deck("مصنع", "صحار", "1 مليون دولار", None, metrics=fin.metrics, scenarios=fin.scenarios,
+                      tornado=fin.tornado)
+    z = zipfile.ZipFile(io.BytesIO(deck.pptx))
+    pres = z.read("ppt/presentation.xml").decode()
+    assert 'embedTrueTypeFonts="1"' in pres and 'typeface="Tajawal"' in pres
+    assert "Arial" not in z.read("ppt/slides/slide2.xml").decode().replace('buFont typeface="Arial"', "")
+    ttf = open("assets/fonts/Tajawal-Regular.ttf", "rb").read()
+    eot = z.read("ppt/fonts/font1.fntdata")
+    size, data_size, version, flags = struct.unpack("<4I", eot[:16])
+    assert size == len(eot) and data_size == len(ttf) and version == 0x00020001 and flags == 0
+    assert eot.endswith(ttf) and struct.unpack("<H", eot[34:36])[0] == 0x504C
+    assert "application/x-fontdata" in z.read("[Content_Types].xml").decode()
