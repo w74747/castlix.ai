@@ -158,8 +158,11 @@ class MarketResearchAgent:
                 for x in r.json().get("results") or []:
                     url, text = (x.get("url") or "").strip(), (x.get("text") or "").strip()
                     if url and text:
-                        out.append({"url": url, "title": fix_mojibake((x.get("title") or url).strip()),
-                                    "content": text[:1500], "engine": "exa"})
+                        item = {"url": url, "title": fix_mojibake((x.get("title") or url).strip()),
+                                "content": text[:1500], "engine": "exa"}
+                        if x.get("publishedDate"):
+                            item["published_date"] = str(x["publishedDate"])[:10]
+                        out.append(item)
                 return out
             except (requests.RequestException, ValueError) as exc:
                 logger.error("خطأ أثناء استعلام Exa عن «%s»: %s", query[:40], exc)
@@ -213,7 +216,10 @@ class MarketResearchAgent:
                 if isinstance(score, (int, float)) and score < min_score:
                     continue  # نتيجة ضعيفة الصلة بالاستعلام (مثل تقارير سلع أخرى)
                 if content and url:
-                    results.append({"url": url, "title": fix_mojibake((r.get("title") or url).strip()), "content": content[:1500]})
+                    item = {"url": url, "title": fix_mojibake((r.get("title") or url).strip()), "content": content[:1500]}
+                    if r.get("published_date"):
+                        item["published_date"] = str(r["published_date"])[:32]
+                    results.append(item)
             if results:
                 data_cache.put("tavily", key, {"results": results}, 3 * data_cache.DAY)
             return {"results": results}
@@ -237,6 +243,21 @@ class MarketResearchAgent:
                 host = r["url"].split("/")[2] if "://" in r["url"] else ""
                 out.append({**r, "topic": "planner", "official": host.endswith(".gov") or ".gov." in host
                             or any(host.endswith(d) for d in GLOBAL_DOMAINS)})
+        return out
+
+    def sector_search(
+        self, items: List[Dict[str, Any]], existing: List[Dict[str, Any]], tracker=None
+    ) -> List[Dict[str, Any]]:
+        """بحث موجّه في مواقع الجهات المتخصصة بقطاع المشروع (utils/sector_sources.sector_queries)."""
+        from utils.sector_sources import is_official
+        seen = {f["url"] for f in existing}
+        out: List[Dict[str, Any]] = []
+        for it in items:
+            for r in self._execute_search(it["query"], tracker=tracker, include_domains=it.get("domains"))["results"]:
+                if r["url"] in seen:
+                    continue
+                seen.add(r["url"])
+                out.append({**r, "topic": "sector", "official": is_official(r["url"])})
         return out
 
     def conduct_research(

@@ -67,6 +67,18 @@ _COUNTRIES: List[Tuple[Tuple[str, ...], str, str, str]] = [
     (("جمهورية مالي", "باماكو"), "MLI", "ML", "مالي"),
 ]
 
+# ISO3 ← الاسم الإنجليزي (لاستعلامات البحث الموجّه وملفات USDA)
+COUNTRY_EN: Dict[str, str] = {
+    "OMN": "Oman", "SAU": "Saudi Arabia", "ARE": "United Arab Emirates", "QAT": "Qatar", "KWT": "Kuwait",
+    "BHR": "Bahrain", "EGY": "Egypt", "JOR": "Jordan", "MAR": "Morocco", "TUN": "Tunisia", "DZA": "Algeria",
+    "IRQ": "Iraq", "YEM": "Yemen", "SDN": "Sudan", "TCD": "Chad", "LBY": "Libya", "LBN": "Lebanon",
+    "TUR": "Turkey", "PAK": "Pakistan", "IND": "India", "NGA": "Nigeria", "ETH": "Ethiopia", "KEN": "Kenya",
+    "TZA": "Tanzania", "NER": "Niger", "MLI": "Mali", "BFA": "Burkina Faso", "CMR": "Cameroon", "SEN": "Senegal",
+    "SOM": "Somalia", "MRT": "Mauritania", "DJI": "Djibouti", "CHN": "China", "USA": "United States",
+    "GBR": "United Kingdom", "DEU": "Germany",
+}
+
+
 # علاوة مخاطر الدولة (Country Risk Premium) — Damodaran، تحديث 5 يناير 2026
 CRP_SOURCE = "Damodaran, Country Default Spreads and Risk Premiums (يناير 2026): https://pages.stern.nyu.edu/~adamodar/New_Home_Page/datafile/ctryprem.html"
 CRP: Dict[str, float] = {

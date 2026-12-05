@@ -56,7 +56,8 @@ def test_team_writes_audits_and_builds_docx():
         "مصنع", "صحار", "1 مليون دولار", FINDINGS, fin.metrics, fin.scenarios, fin.tornado,
         fin.undocumented, fin.total_assumptions, 0.10, progress=msgs.append,
     )
-    assert set(draft.sections) == {"market", "technical", "legal", "hr", "financial"}
+    # «مصنع» نشاط تصنيعي: يُضاف فصل الصناعات التحويلية من المواد الخام المحلية
+    assert set(draft.sections) == {"market", "technical", "legal", "hr", "value_chain", "financial"}
     assert all("[7]" not in v for v in draft.sections.values())          # الإحالة لمصدر غير موجود حُذفت
     assert draft.risks and draft.risks[0]["refs"] == [1]                  # الإحالة 9 غير صالحة حُذفت
     assert any("صُحِّح" in n for n in draft.qa_notes)                    # جولة التصحيح بعد التدقيق

@@ -28,6 +28,9 @@ from reportlab.platypus import (BaseDocTemplate, CondPageBreak, Flowable, Frame,
 import config_branding as brand
 from utils.text_fix import fix_mojibake  # noqa: F401  (يُعاد تصديره)
 from agents.study_team import SECTIONS
+from utils.sector_sources import classify, source_plan
+
+BODY_SECTIONS = ("market", "technical", "legal", "hr", "value_chain")
 
 # ---------------------------------------------------------------------------
 # الهوية: ألوان فاتحة على ورق أبيض دائماً
@@ -629,7 +632,8 @@ class _Doc(BaseDocTemplate):
         for n in refs:
             f = _SRC[n]
             host = (f.get("url") or "").split("/")[2].replace("www.", "") if "://" in (f.get("url") or "") else ""
-            label = f"[{n}] " + ("رسمي · " if f.get("official") else "") + clean(f.get("title", ""))
+            label = (f"[{n}] " + ("رسمي · " if f.get("official") else "")
+                     + (f"بيانات قديمة {f.get('data_year')} · " if f.get("stale") else "") + clean(f.get("title", "")))
             label = re.sub(r"\s+", " ", label).strip()
             tail = f" — {host}" if host else ""
             while label and _line_width(_tokens(label + tail, FONT, FONT_BOLD, size, INK)) > per_item:
@@ -838,6 +842,8 @@ CHAPTER_DESC = {
     "legal": "التراخيص والاشتراطات التنظيمية في بلد المشروع.",
     "hr": "الهيكل التنظيمي والكوادر وتكاليفها.",
     "financial": "السيناريوهات والحساسية ومؤشرات الربحية.",
+    "value_chain": "المواد الخام المحلية والصناعات التحويلية الممكنة عليها.",
+    "failure": "متى تنقلب المؤشرات إلى سلبية، بقيم حدية من النموذج.",
     "risks": "أهم المخاطر واحتمالها وأثرها وخطط التخفيف.",
     "missing": "البيانات غير المتاحة التي قد تغيّر النتيجة لو عُرفت.",
     "reco": "قراءة المؤشرات والبيانات المطلوب استكمالها.",
@@ -912,11 +918,13 @@ def build_project_pdf(
     recommendation: Optional[Dict[str, str]] = None,
     verification: Optional[Dict[str, Any]] = None,   # تقرير وكيل التدقيق (agents/verifier.py)
     reverse: Optional[List[Dict[str, Any]]] = None,  # الحساسية العكسية (agents/finance_core.reverse_sensitivity)
+    failure: Optional[List[Dict[str, Any]]] = None,  # شروط فشل المشروع (agents/finance_core.failure_conditions)
 ) -> bytes:
     _register_fonts()
     metrics, scenarios = metrics or {}, scenarios or {}
     tornado, assumptions, findings, notes = tornado or [], assumptions or [], findings or [], notes or []
     reverse = reverse or []
+    failure = failure or list(getattr(draft, "failure", None) or []) if draft else (failure or [])
     from agents.study_team import fallback_missing
     missing = list(getattr(draft, "missing_info", None) or []) if draft else []
     if not missing:
@@ -940,10 +948,12 @@ def build_project_pdf(
 
     # الفصول المتاحة فعلاً (لا نعرض فصلاً فارغاً)
     chapters: List[Tuple[str, str]] = [("exec", "ملخص البيانات"), ("overview", "نظرة عامة على المشروع")]
-    for k in ("market", "technical", "legal", "hr"):
+    for k in BODY_SECTIONS:
         if sections.get(k) or (k == "market" and market_summary):
             chapters.append((k, SECTIONS[k]["title"]))
     chapters.append(("financial", SECTIONS["financial"]["title"]))
+    if failure:
+        chapters.append(("failure", "شروط فشل المشروع"))
     if draft is not None:
         chapters.append(("risks", "المخاطر وخطط التخفيف"))
     if missing:
@@ -1038,7 +1048,7 @@ def build_project_pdf(
                                              W, bg=AMBER_PALE, accent=AMBER)]
 
         # ---- الفصول المتخصصة ----
-        for k in ("market", "technical", "legal", "hr"):
+        for k in BODY_SECTIONS:
             if k not in num:
                 continue
             chapter(k, SECTIONS[k]["title"])
@@ -1098,6 +1108,24 @@ def build_project_pdf(
         if sections.get("financial"):
             story += render_markdown(sections["financial"], W, skip_title=SECTIONS["financial"]["title"])
 
+        # ---- شروط فشل المشروع ----
+        if "failure" in num:
+            chapter("failure", "شروط فشل المشروع",
+                    "الظروف التي تنقلب عندها المؤشرات إلى سلبية، محسوبة من النموذج المالي نفسه بفرضيات الأساس.")
+            sev_ar = {"high": "قريب", "medium": "متوسط", "low": "بعيد"}
+            sev_col = {"high": ROSE, "medium": AMBER, "low": MUTED}
+            rows = [["#", "الشرط", "القرب من الحد"]]
+            for i, c in enumerate(failure, 1):
+                sv = c.get("severity", "medium")
+                rows.append([str(i), clean(c.get("text", "")),
+                             RTLText(sev_ar.get(sv, sv), size=8.5, font=FONT_BOLD, color=sev_col.get(sv, INK),
+                                     space_after=0)])
+            story.append(rtl_table(rows, [0.4, 6.0, 1.2], W, size=9))
+            story.append(Spacer(1, 8))
+            story.append(RTLText("«قريب» يعني أن تغيراً أقل من 10% في افتراض واحد (أو أقل من نقطتين في معدل الخصم) يكفي لبلوغ الحد. "
+                                 "كل حد محسوب مع ثبات بقية الافتراضات؛ اجتماع أكثر من تغير معاً يبلغ الحد أسرع. "
+                                 "يمكن إعادة حسابها بتعديل ورقة INPUTS في ملف Excel.", size=9, color=MUTED))
+
         # ---- المخاطر ----
         if "risks" in num:
             chapter("risks", "المخاطر وخطط التخفيف")
@@ -1155,6 +1183,20 @@ def build_project_pdf(
                 [a["id"], a["label"], a["unit"], _val(a, "base"), _val(a, "down"), _val(a, "up"),
                  CONF_AR.get(a["confidence"], a["confidence"]), a["source"]] for a in assumptions
             ], [0.95, 2, 0.9, 0.9, 0.9, 0.9, 0.8, 2.1], W, size=7.5))
+        refs = source_plan(plan.get("sector_keys_resolved") or classify(project, plan))["refs"]
+        if refs:
+            story += [Spacer(1, 14), CondPageBreak(80),
+                      RTLText("ملحق: المصادر المرجعية لقطاع المشروع", size=12.5, font=FONT_BOLD, color=HEAD, space_after=2),
+                      RTLText("اختيرت حسب نشاط المشروع. ما ظهر منها في الإحالات جُلب آلياً، والبقية مراجع للتحقق اليدوي.",
+                              size=9, color=MUTED, space_after=5)]
+            story.append(rtl_table([["المصدر", "ما يقدمه", "الرابط"]] + [[n, w, u] for n, u, w in refs],
+                                   [1.8, 2.4, 2.6], W, size=8))
+        stale = [f for f in findings if f.get("stale")]
+        if stale:
+            story += [Spacer(1, 10), callout("تنبيه قِدم البيانات", [RTLText(
+                f"{len(stale)} من مصادر الملف بياناتها أقدم من سنتين، ووُسمت بعبارة «بيانات قديمة» في التذييلات: "
+                + "، ".join(f"[{i}] ({f.get('data_year')})" for i, f in enumerate(findings, 1) if f.get("stale"))
+                + ". يُنصح بتحديثها من المصدر قبل الاعتماد عليها.", size=9.5, space_after=0)], W, bg=AMBER_PALE, accent=AMBER)]
         story += [Spacer(1, 14), CondPageBreak(80),
                   RTLText("ملحق ب: تقرير التدقيق والجودة", size=12.5, font=FONT_BOLD, color=HEAD, space_after=4)]
         documented = sum(1 for a in assumptions if a.get("confidence") != "Low")

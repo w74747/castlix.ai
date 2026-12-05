@@ -24,6 +24,8 @@ from typing import Any, Callable, Dict, List, Optional
 from agents.finance_core import describe_reverse, payback_text
 from utils.damodaran import INDUSTRIES
 from utils.llm_gateway import LLMGateway, ask_json
+from utils.data_age import stale_tag
+from utils.sector_sources import classify, keys_help, source_plan, sources_note
 
 logger = logging.getLogger("CastlixStudyTeam")
 
@@ -37,6 +39,7 @@ COMMON_RULES = """قواعد إلزامية:
   (مثل: «حجم السوق المحلي للمنتج: تعذّر التحقق، فلا يوجد رقم رسمي في المصادر المتاحة.»).
   لا تملأ الفراغ برقم تقديري أو نطاق تخميني أو متوسط عالمي، ولا تخترع أسماء شركات أو جهات أو قوانين.
 - المقتطفات الموسومة «(ملف من العميل)» معلومات قدّمها صاحب المشروع من ملفاته: اعتمدها وأحِل إليها كبقية المقتطفات، واذكر أنها من ملف العميل عند عرض أرقامها، وإن تعارضت مع البحث فاعرض الرقمين وأشر للتعارض.
+- المقتطفات الموسومة «⚠ بيانات قديمة (سنة)» أقدم من سنتين: إن استخدمت رقماً منها فاذكر سنته صراحةً ونبّه إلى أنه قد لا يعكس الوضع الحالي.
 - الأرقام المالية (NPV، IRR، الإيرادات...) تُؤخذ حصراً من كتلة "مؤشرات النموذج المالي" دون تعديل.
 - هذا ملف جمع وترتيب بيانات مبدئية، لا دراسة جدوى: لا تستخدم عبارات «دراسة جدوى» أو «مجدٍ» أو «نوصي بالاستثمار»، ولا تقدّم توصية استثمارية. اعرض البيانات وما تشير إليه وما يحتاج تحققاً.
 - التنسيق: فقرات قصيرة، و"### " للعناوين الفرعية، و"- " للنقاط. بلا جداول Markdown وبلا رموز تعبيرية."""
@@ -62,12 +65,24 @@ SECTIONS: Dict[str, Dict[str, str]] = {
         "brief": "الهيكل التنظيمي المقترح، الوظائف الرئيسية وعددها، متطلبات التوطين، "
                  "ومستويات الرواتب إن وُجدت في المقتطفات.",
     },
+    "value_chain": {
+        "title": "فرص التصنيع التحويلي من المواد الخام المحلية",
+        "brief": "المواد الخام المتوفرة في بلد المشروع ذات الصلة بالنشاط (زراعية أو حيوانية أو معدنية أو نفطية) وحجم إنتاجها "
+                 "أو تصديرها كما تظهر في المقتطفات الرسمية (FAOSTAT، USDA PSD، Comtrade، البنك الدولي، USGS)، ثم الصناعات "
+                 "التحويلية الممكنة عليها مرتبة بقربها من قدرات البلد الحالية: المنتج المصنّع، والمادة الخام، والدليل على توفرها، "
+                 "وأسعار المادة الخام والمنتج المصنّع إن وردت (Pink Sheet، Comtrade)، وما يلزم للتحقق. "
+                 "اذكر كيف يمكن للمشروع الحالي أن يستفيد منها (تكامل رأسي، منتجات ثانوية، استبدال واردات). "
+                 "لا تقترح صناعة بلا دليل على توفر مادتها الخام في المقتطفات؛ ما لا دليل عليه يُكتب «تعذّر التحقق».",
+    },
     "financial": {
         "title": "البيانات والتقديرات المالية",
         "brief": "قراءة تحليلية لمؤشرات النموذج المالي: الربحية، العائد مقارنة بمعدل الخصم، الاسترداد، "
                  "قدرة خدمة الدين، أهم محركات القيمة من تحليل الحساسية، وجودة توثيق الفرضيات. لا تضف أرقاماً جديدة.",
     },
 }
+
+# أقسام تُكتب فقط حين يتطلبها قطاع المشروع (utils/sector_sources.VALUE_CHAIN_SECTORS)
+OPTIONAL_SECTIONS = {"value_chain"}
 
 PLANNER_PROMPT = """أنت قائد فريق جمع وترتيب بيانات المشاريع. خطط لجمع البيانات قبل الكتابة.
 أجب بـ JSON فقط:
@@ -79,8 +94,12 @@ PLANNER_PROMPT = """أنت قائد فريق جمع وترتيب بيانات ا
   "hs_codes": ["حتى 3 رموز HS من 6 أرقام للمنتج الرئيسي ومادته الخام إن كان سلعة مادية، مثل 151550 لزيت السمسم و120740 لبذوره؛ قائمة فارغة للخدمات"],
   "search_queries": ["حتى 6 استعلامات بحث دقيقة بالعربية أو الإنجليزية تسد فجوات البيانات"],
   "industry": "اسم قطاع واحد حرفياً من قائمة قطاعات Damodaran أدناه، الأقرب لنشاط المشروع",
-  "fao_items": ["حتى رمزين رقميين لبنود FAOSTAT إن كان المشروع يعتمد على محصول زراعي (مثل 289 للسمسم، 242 للفول السوداني، 577 للتمور)؛ قائمة فارغة لغير ذلك"]
+  "fao_items": ["حتى رمزين رقميين لبنود FAOSTAT إن كان المشروع يعتمد على محصول زراعي (مثل 289 للسمسم، 242 للفول السوداني، 577 للتمور)؛ قائمة فارغة لغير ذلك"],
+  "product_en": "المنتج أو الخدمة الرئيسية بالإنجليزية في كلمتين إلى أربع (مثل sesame oil، frozen beef، last-mile delivery)",
+  "sector_keys": ["من 1 إلى 3 رموز حرفياً من قائمة قطاعات المصادر أدناه، الأقرب لنشاط المشروع، الأهم أولاً"],
+  "raw_materials": ["حتى 5 مواد خام يُرجَّح توفرها في بلد المشروع ولها صلة بالنشاط أو بصناعات تحويلية قريبة منه، بالإنجليزية بكلمة أو كلمتين (مثل sesame، limestone، natural gas)؛ قائمة فارغة إن لم تنطبق"]
 }
+قطاعات المصادر: """ + keys_help() + """
 قطاعات Damodaran: """ + "، ".join(INDUSTRIES)
 
 RISK_PROMPT = """أنت محلل مخاطر. حدد أهم 6 إلى 8 مخاطر للمشروع من واقع المقتطفات ومؤشرات النموذج.
@@ -92,7 +111,7 @@ AUDITOR_PROMPT = """أنت مدقق جودة مستقل. راجع أقسام م�
 ابحث عن: أرقام بلا إحالة أو بإحالة لا تدعمها، تناقض بين الأقسام، تناقض مع مؤشرات النموذج المالي،
 ادعاءات مبالغ فيها، استنتاجات غير موسومة بـ«استنتاج:» تُعرض كأنها حقائق،
 أرقام تقديرية ملأت فراغاً كان يجب أن يُكتب عنه «تعذّر التحقق»، أي وصف للملف بأنه دراسة جدوى أو أي توصية استثمارية، وأسئلة جوهرية لم يُجب عنها.
-أجب بـ JSON فقط: {"issues": [{"section": "market|technical|legal|hr|financial", "severity": "high|medium|low",
+أجب بـ JSON فقط: {"issues": [{"section": "market|technical|legal|hr|value_chain|financial", "severity": "high|medium|low",
 "issue": "وصف محدد", "fix": "التصحيح المطلوب"}]}. إن لم توجد ملاحظات جوهرية أعد قائمة فارغة."""
 
 EXEC_PROMPT = """أنت محلل بيانات تكتب ملخص ملف بيانات مشروع مبدئية: الأهم أولاً.
@@ -218,6 +237,7 @@ class StudyDraft:
     recommendation: Dict[str, str]
     qa_notes: List[str] = field(default_factory=list)
     missing_info: List[Dict[str, Any]] = field(default_factory=list)   # المعلومات الناقصة التي قد تغيّر النتيجة
+    failure: List[Dict[str, Any]] = field(default_factory=list)        # شروط فشل المشروع (finance_core.failure_conditions)
 
 
 _UNVERIFIED = re.compile(r"تعذ[ّ]?ر التحقق")
@@ -271,7 +291,8 @@ class StudyTeam:
     @staticmethod
     def snippets(findings: List[Dict[str, Any]], limit_chars: int = 900) -> str:
         return "\n\n".join(
-            f"[{i}] {'(رسمي) ' if f.get('official') else ('(ملف من العميل) ' if f.get('client') else '')}{f.get('title', '')} — {f.get('url', '')}\n"
+            f"[{i}] {'(رسمي) ' if f.get('official') else ('(ملف من العميل) ' if f.get('client') else '')}"
+            f"{stale_tag(f.get('data_year')) + ' ' if f.get('stale') else ''}{f.get('title', '')} — {f.get('url', '')}\n"
             f"{(f.get('content') or '')[:limit_chars]}"
             for i, f in enumerate(findings, 1)
         ) or "لا توجد مقتطفات."
@@ -290,6 +311,10 @@ class StudyTeam:
         prompt = (
             f"المشروع: {ctx['project']} | الموقع: {ctx['location']} | القطاع: {ctx['plan'].get('sector', '')}\n\n"
             f"اكتب قسم «{sec['title']}» (400 إلى 700 كلمة). يغطي: {sec['brief']}\n"
+            + (f"\n{ctx['sources_note']}\nإن غابت بيانات أحد هذه المصادر عن المقتطفات فاذكر المصدر الذي يُرجع إليه للتحقق.\n"
+               if ctx.get("sources_note") else "")
+            + (f"المواد الخام المرشحة من المخطط (تحتاج دليلاً من المقتطفات): {', '.join(map(str, ctx['plan'].get('raw_materials') or []))}\n"
+               if key == "value_chain" and ctx["plan"].get("raw_materials") else "")
             + (f"أسئلة المخطط لهذا القسم:\n{questions}\n" if questions else "")
             + (f"\nملاحظات المدقق الواجب تصحيحها:\n{feedback}\n" if feedback else "")
             + f"\nمؤشرات النموذج المالي:\n{ctx['metrics_block']}\n\nمقتطفات البحث:\n{ctx['snippets']}"
@@ -337,7 +362,7 @@ class StudyTeam:
             data = self._ask_json(AUDITOR_PROMPT, f"مؤشرات النموذج:\n{ctx['metrics_block']}\n\n"
                                                    f"المقتطفات:\n{ctx['snippets']}\n\nالأقسام:\n{body}",
                                    tracker)
-            return [i for i in data.get("issues", []) if isinstance(i, dict) and i.get("section") in SECTIONS]
+            return [i for i in data.get("issues", []) if isinstance(i, dict) and i.get("section") in sections]
         except Exception as exc:  # noqa: BLE001
             logger.warning("تعذر التدقيق: %s", exc)
             return []
@@ -360,6 +385,7 @@ class StudyTeam:
         progress: Optional[Callable[[str], None]] = None,
         reverse: Optional[List[Dict[str, Any]]] = None,
         assumptions: Optional[List[Dict[str, Any]]] = None,
+        failure: Optional[List[Dict[str, Any]]] = None,
     ) -> StudyDraft:
         say = progress or (lambda _m: None)
         plan = plan or self.plan(project, location, capital, tracker)
@@ -370,11 +396,15 @@ class StudyTeam:
                                            reverse),
             "reverse": reverse or [], "assumptions": assumptions or [],
         }
+        sector_keys = classify(project, plan)
+        plan.setdefault("sector_keys_resolved", sector_keys)
+        ctx["sources_note"] = sources_note(sector_keys)
+        active = [k for k in SECTIONS if k not in OPTIONAL_SECTIONS or source_plan(sector_keys)["value_chain"]]
 
         say("✍️ فريق الوكلاء المتخصصين يكتب أقسام الدراسة...")
         sections: Dict[str, str] = {}
         with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-            futures = {k: pool.submit(self._write_section, k, ctx, tracker) for k in SECTIONS}
+            futures = {k: pool.submit(self._write_section, k, ctx, tracker) for k in active}
             risk_future = pool.submit(self._risks, ctx, tracker)
             for k, fut in futures.items():
                 try:
@@ -421,6 +451,8 @@ class StudyTeam:
                 f"{EXEC_PROMPT}\n{COMMON_RULES}",
                 f"المشروع: {project} | {location}\nقراءة المؤشرات: {rec['verdict']}. {rec['conditions']}\n\n"
                 f"مؤشرات النموذج:\n{ctx['metrics_block']}\n\n"
+                + (("شروط فشل المشروع المحسوبة من النموذج (اذكر أقربها في الملخص بأرقامه كما هي):\n"
+                    + "\n".join(f"- {c['text']}" for c in (failure or [])[:5]) + "\n\n") if failure else "")
                 + "\n\n".join(f"=== {SECTIONS[k]['title']} ===\n{v[:2500]}" for k, v in sections.items()),
                 tracker,
             )
@@ -430,4 +462,4 @@ class StudyTeam:
             executive = f"قراءة المؤشرات: {rec['verdict']}. {rec['conditions']}"
 
         return StudyDraft(plan=plan, sections=sections, risks=risks, executive=executive,
-                          recommendation=rec, qa_notes=qa_notes, missing_info=missing)
+                          recommendation=rec, qa_notes=qa_notes, missing_info=missing, failure=failure or [])

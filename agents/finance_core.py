@@ -348,3 +348,90 @@ def describe_reverse(r: Dict, which: str = "npv_drop", drop: float = 0.30) -> st
         mag = f"{abs(c):.0%}" if abs(c) >= 0.01 else f"{abs(c):.1%}"
     verb = ("ارتفاع" if c > 0 else "انخفاض")
     return f"يكفي {verb} {r['label']} بمقدار {mag} حتى {target}"
+
+
+def _fmt_threshold(v: float, kind: str, unit: str) -> str:
+    if kind == "pts":
+        return f"{v:.1%}"
+    txt = f"{v:,.2f}" if abs(v) < 1000 else f"{v:,.0f}"
+    return f"{txt} {unit}".strip()
+
+
+def _money_neg(v: float) -> str:
+    """المبلغ السالب بين قوسين (اتجاه علامة الطرح ينقلب داخل السطر العربي)."""
+    return f"({abs(v):,.0f}) دولار" if v < 0 else f"{v:,.0f} دولار"
+
+
+def failure_conditions(p: Params, scenarios: Optional[Dict[str, Dict[str, Any]]] = None,
+                       units: Optional[Dict[str, str]] = None) -> List[Dict[str, Any]]:
+    """شروط فشل المشروع: الظروف التي تنقلب عندها المؤشرات إلى سلبية، بقيم حدّية محسوبة من النموذج نفسه.
+
+    لكل افتراض رئيسي: القيمة التي يصبح عندها صافي القيمة الحالية سالباً (مع ثبات البقية)، مرتبة من الأقرب
+    (الأخطر) إلى الأبعد. ثم شروط تشغيلية: استغلال التعادل، تغطية خدمة الدين، الاعتماد على القيمة النهائية،
+    والسيناريو المتشائم. كل شرط: text، severity (high|medium|low)، وللافتراضات key وthreshold وchange."""
+    units = units or {}
+    base = run_model(p)["metrics"]
+    npv0 = base["npv_tv"]
+    out: List[Dict[str, Any]] = []
+    if npv0 <= 0:
+        out.append({"key": "base", "severity": "high",
+                    "text": f"صافي القيمة الحالية سالب بالفرضيات الحالية نفسها: {_money_neg(npv0)}. "
+                            "المشروع لا يغطي تكلفة رأس المال ما لم تتحسن فرضياته."})
+    else:
+        rows = []
+        for key, label, kind in REVERSE_VARS:
+            d = 0.01 if kind == "pts" else 0.10
+            lo = run_model(_apply(p, key, -d))["metrics"]["npv_tv"]
+            hi = run_model(_apply(p, key, +d))["metrics"]["npv_tv"]
+            adverse = -1 if lo < hi else 1
+            if kind == "pts":
+                limit = 0.40 if adverse > 0 else max(0.0, p.wacc - p.terminal_g - 0.0005)
+            else:
+                limit = 0.99 if adverse < 0 else 9.0
+            c = _solve(lambda x, key=key: run_model(_apply(p, key, x))["metrics"]["npv_tv"], 0.0, adverse, limit)
+            if c is None:
+                continue
+            bv = _base_value(p, key)
+            value = bv + c if kind == "pts" else bv * (1 + c)
+            unit = "" if key in ("fixed", "capex") else units.get({"price": "price", "volume": "capacity",
+                                                                  "var_cost": "var_cost"}.get(key, ""), "")
+            if key in ("fixed", "capex"):
+                unit = "دولار"
+            mag = f"{abs(c) * 100:.1f} نقطة مئوية" if kind == "pts" else f"{abs(c):.0%}"
+            name = label + (" في السنة الأولى" if key == "volume" else "")
+            closeness = abs(c) * (5 if kind == "pts" else 1)   # نقطة واحدة في معدل الخصم ≈ 5% في غيره
+            sev = "high" if closeness < 0.10 else ("medium" if closeness < 0.25 else "low")
+            rows.append((closeness, {
+                "key": key, "label": label, "kind": kind, "change": c, "threshold": value, "severity": sev,
+                "text": f"إذا {'ارتفع' if c > 0 else 'انخفض'} {name} إلى {_fmt_threshold(value, kind, unit)} "
+                        f"({'ارتفاع' if c > 0 else 'انخفاض'} {mag} عن الأساس) مع ثبات بقية الافتراضات، "
+                        "يصبح صافي القيمة الحالية سالباً.",
+            }))
+        out += [r for _, r in sorted(rows, key=lambda t: t[0])]
+    be = base.get("break_even_util")
+    if be is not None:
+        if be > p.util_max:
+            out.append({"key": "break_even", "severity": "high",
+                        "text": f"حتى بأقصى استغلال مفترض للطاقة ({p.util_max:.0%}) لا تغطي الإيرادات المصروفات الثابتة "
+                                f"(يلزم {be:.0%}): خسارة تشغيلية مستمرة."})
+        else:
+            out.append({"key": "break_even", "severity": "high" if be > 0.7 else "medium" if be > 0.5 else "low",
+                        "text": f"إذا بقي استغلال الطاقة دون {be:.0%} (بأسعار وتكاليف السنة الأولى) تكون EBITDA سالبة، "
+                                "أي خسارة تشغيلية قبل الإهلاك والفوائد."})
+    dscr = base.get("min_dscr")
+    if dscr is not None and dscr < 1.2:
+        out.append({"key": "dscr", "severity": "high" if dscr < 1.0 else "medium",
+                    "text": (f"التدفق النقدي لا يغطي خدمة الدين في سنة واحدة على الأقل (أدنى تغطية {dscr:.2f}x): "
+                             "خطر تعثر في السداد ما لم يُعَد جدولة الدين أو تُخفَّض نسبته.") if dscr < 1.0 else
+                            (f"أدنى تغطية لخدمة الدين {dscr:.2f}x أقل من 1.2x التي تطلبها البنوك عادة: "
+                             "أي انخفاض إضافي في التدفق يضع المشروع تحت ضغط السداد.")})
+    if base.get("tv_dependent"):
+        out.append({"key": "terminal", "severity": "high",
+                    "text": f"إذا توقف المشروع بعد السنة {HORIZON} (لا قيمة نهائية) يكون صافي القيمة الحالية سالباً "
+                            f"بقيمة {_money_neg(base['npv_explicit'])}، فالنتيجة الموجبة تعتمد كلياً على الاستمرار بعدها."})
+    down = ((scenarios or {}).get("Downside") or {}).get("npv_tv")
+    if down is not None and down < 0 < npv0:
+        out.append({"key": "downside", "severity": "medium",
+                    "text": f"في السيناريو المتشائم (تراجع الافتراضات معاً) يصبح صافي القيمة الحالية سالباً: {_money_neg(down)}."})
+    rank = {"high": 0, "medium": 1, "low": 2}
+    return sorted(out, key=lambda c: rank.get(c.get("severity"), 1))   # ترتيب مستقر: الأقرب أولاً داخل كل درجة
