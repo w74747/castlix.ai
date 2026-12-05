@@ -718,6 +718,35 @@ def _sheet_capex(wb: Workbook, bd: Dict[str, Any], drives: bool, client_capex: O
     return tot
 
 
+def _sheet_mix(wb: Workbook, mix: List[Dict[str, Any]]) -> int:
+    """ورقة مزيج المنتجات: السعر والتكلفة المرجحان بصيغ حية (يرتبط بهما INPUTS). يعيد صف المرجح."""
+    ws = wb.create_sheet("ProductMix")
+    ws.sheet_view.rightToLeft = True
+    ws["A1"].value = "مزيج المنتجات — السعر والتكلفة المرجحان بحصص المبيعات"
+    ws["A1"].font = F_TITLE
+    ws["A2"].value = "عدّل الحصص أو الأسعار هنا؛ يتحدث سعر البيع والتكلفة المتغيرة في INPUTS (سيناريو الأساس)."
+    ws["A2"].font = F_NOTE
+    _hdr(ws, 4, ["المنتج", "حصة المبيعات", "", "", "سعر الوحدة", "التكلفة المتغيرة", "الهامش للوحدة", "المصدر"])
+    r = 5
+    for m in mix:
+        _put(ws, f"A{r}", m["product"], F_TXT)
+        _put(ws, f"B{r}", m["share"], F_IN, NF_PCT, align="center")
+        _put(ws, f"E{r}", m["price"], F_IN, NF_NUM)
+        _put(ws, f"F{r}", m["var_cost"], F_IN, NF_NUM)
+        _put(ws, f"G{r}", f"=E{r}-F{r}", F_TXT, NF_NUM)
+        _put(ws, f"H{r}", (f"[{m['ref']}] " if m.get("ref") else "تقدير: ") + (m.get("rationale") or ""), F_NOTE)
+        r += 1
+    tot = r
+    _put(ws, f"A{tot}", "المرجح (يدخل النموذج)", F_BOLD, fill=FILL_GOLD)
+    _put(ws, f"B{tot}", f"=SUM(B5:B{tot - 1})", F_BOLD, NF_PCT, fill=FILL_GOLD, align="center")
+    for col in "EFG":
+        _put(ws, f"{col}{tot}", f"=SUMPRODUCT($B$5:$B${tot - 1},{col}5:{col}{tot - 1})/SUM($B$5:$B${tot - 1})",
+             F_BOLD, NF_NUM, fill=FILL_GOLD)
+    for col, w in zip("ABCDEFGH", (40, 14, 2, 2, 16, 16, 16, 70)):
+        ws.column_dimensions[col].width = w
+    return tot
+
+
 def _as_dict(bd: Any) -> Optional[Dict[str, Any]]:
     if bd is None:
         return None
@@ -802,6 +831,15 @@ class FinancialModelingAgent:
                 for col, src in (("E", "K"), ("F", "J")):
                     ws[f"{col}{r}"].value = f"=CapEx!${src}${tot}"
                     ws[f"{col}{r}"].font = F_LINK
+        mix = ((overrides or {}).get("price") or {}).get("mix")
+        if mix:
+            mrow = _sheet_mix(wb, mix)
+            order.insert(order.index("Sensitivity") + 1, "ProductMix")
+            wi = wb["INPUTS"]
+            for key, col in (("price", "E"), ("var_cost", "F")):
+                r = ROW[key]
+                wi[f"D{r}"].value = f"=ProductMix!${col}${mrow}"
+                wi[f"D{r}"].font = F_LINK
         wb._sheets.sort(key=lambda sh: order.index(sh.title) if sh.title in order else len(order))
         wb.active = 0
         return wb, items, warnings, capex_note
@@ -832,6 +870,9 @@ class FinancialModelingAgent:
         ]
         units = {a.key: a.unit for a in items}
         base["units"] = {"volume": units.get("capacity", ""), "price": units.get("price", "")}
+        mix = ((overrides or {}).get("price") or {}).get("mix")
+        if mix:
+            base["product_mix"] = [{k: m[k] for k in ("product", "share", "price", "var_cost", "ref")} for m in mix]
         bd = _as_dict(capex_breakdown)
         if bd:
             bd["drives"] = parse_capital(capital_text)[0] is None
