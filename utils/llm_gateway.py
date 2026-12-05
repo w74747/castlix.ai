@@ -210,6 +210,11 @@ class LLMGateway:
             _DOWN[p] = {"until": time.time() + DOWN_SECONDS, "reason": reason}
             if first:
                 logger.error("تعطيل %s مؤقتاً: %s", p, reason)
+            try:  # تنبيه فوري للمشرف (مرة كل ساعة لكل مزود)
+                from utils import balance
+                balance.report_problem(p, reason, str(e))
+            except Exception:  # noqa: BLE001 — التنبيه لا يوقف العمل أبداً
+                logger.debug("تعذر تنبيه المشرف", exc_info=True)
         if reason and tracker and hasattr(tracker, "stage"):
             tracker.stage(f"llm_{p}", f"failed: {reason} — استُخدم مزود بديل")
 

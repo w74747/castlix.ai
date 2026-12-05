@@ -83,6 +83,8 @@ async def parse_financial_document(file_bytes: bytes, filename: str) -> Tuple[st
                         os.remove(tmp_path)
             except Exception as exc:
                 logger.warning(f"تعذر استخدام LlamaParse ({exc})؛ سيتم التراجع للمحلل المحلي.")
+                from utils import balance
+                balance.check_error("llamaparse", exc)
 
         # استخراج PDF محلياً كبديل سريع
         try:

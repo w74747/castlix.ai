@@ -39,9 +39,10 @@ from agents.finance import FinancialModelingAgent, parse_capital
 from agents.market import MarketResearchAgent
 from agents.presentation import PresentationAgent
 from agents.study_team import StudyTeam, recommend
-from database import Project, InvoiceRecord, SessionLocal, init_db
+from database import CostLog, Project, InvoiceRecord, SessionLocal, init_db
 from redis_cache import cache
 from utils.client_files import SUPPORTED_HINT, add_client_doc, client_findings, extract_client_file
+from utils import balance
 from utils.cost_tracker import CostTracker
 from utils.doc_parser import DocParseError, parse_financial_document
 from utils.invoice_generator import InvoiceGenerator
@@ -106,6 +107,13 @@ async def finish_tracker(app: Application, tracker: CostTracker) -> None:
     logger.info("cost=%s stages=%s", tracker.total_usd(), tracker.stages)
     tracker.persist()
     await admin_notify(app, tracker.report_html())
+    try:  # تنبيه مسبق إذا اقترب رصيد خدمة من النفاد
+        warns = await asyncio.to_thread(balance.low_balance_warnings)
+        if warns:
+            await admin_notify(app, "⚠️ <b>تنبيه رصيد منخفض</b>\n" + "\n".join(f"• {esc(w)}" for w in warns)
+                               + "\nللتفاصيل: /balance")
+    except Exception:  # noqa: BLE001 — فحص الرصيد لا يوقف التسليم
+        logger.warning("تعذر فحص الأرصدة بعد العملية", exc_info=True)
 
 
 # -----------------------------------------------------------------------------
@@ -122,6 +130,34 @@ async def deny(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def whoami(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(f"معرّفك: {update.effective_user.id}")
+
+
+def _month_cost() -> float | None:
+    """إجمالي تكلفة العمليات آخر 30 يوماً من جدول cost_logs (تقدير عدّاد البوت)."""
+    import datetime
+    from sqlalchemy import func
+    db = SessionLocal()
+    try:
+        since = datetime.datetime.utcnow() - datetime.timedelta(days=30)
+        return float(db.query(func.coalesce(func.sum(CostLog.total_cost_usd), 0.0))
+                     .filter(CostLog.created_at >= since).scalar() or 0.0)
+    except Exception:  # noqa: BLE001
+        logger.warning("تعذر حساب تكلفة الشهر", exc_info=True)
+        return None
+    finally:
+        db.close()
+
+
+async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """أمر المشرف: الأرصدة المتبقية وحالة كل خدمة مدفوعة."""
+    uid = update.effective_user.id if update.effective_user else None
+    if config.ADMIN_CHAT_ID and uid != config.ADMIN_CHAT_ID:
+        await update.message.reply_text("هذا الأمر للمشرف فقط.")
+        return
+    await update.message.reply_text("⏳ جاري فحص الأرصدة...")
+    data = await asyncio.to_thread(balance.collect)
+    cost = await asyncio.to_thread(_month_cost)
+    await safe_send(context.bot, update.effective_chat.id, balance.report_html(data, cost))
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -847,6 +883,7 @@ def build_application() -> Application:
         persistent=True,
     )
     app.add_handler(CommandHandler("whoami", whoami))
+    app.add_handler(CommandHandler("balance", balance_cmd, filters=AUTH))
     app.add_handler(conv)
     app.add_handler(MessageHandler(~AUTH & ~filters.Regex(r"^/whoami"), deny), group=1)
     app.add_error_handler(on_error)

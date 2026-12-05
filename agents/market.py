@@ -8,6 +8,7 @@ import os
 from typing import Any, Dict, List, Optional
 
 import config
+from utils import balance
 import requests
 
 from utils import data_cache
@@ -94,9 +95,13 @@ class MarketResearchAgent:
                 data = r.json()
             except (requests.RequestException, ValueError) as exc:
                 logger.error("خطأ أثناء استعلام SerpApi عن «%s»: %s", q[:40], exc)
+                resp = getattr(exc, "response", None)
+                balance.check_error("serpapi", f"{exc} {resp.text[:200] if resp is not None else ''}",
+                                    resp.status_code if resp is not None else None)
                 return []
             if data.get("error"):
                 logger.warning("SerpApi: %s", data["error"])
+                balance.check_error("serpapi", data["error"])
                 return []
             return [{k: x.get(k) for k in ("title", "rating", "reviews", "type", "address", "price", "website")}
                     for x in (data.get("local_results") or [])[:12] if x.get("title")]
@@ -158,6 +163,9 @@ class MarketResearchAgent:
                 return out
             except (requests.RequestException, ValueError) as exc:
                 logger.error("خطأ أثناء استعلام Exa عن «%s»: %s", query[:40], exc)
+                resp = getattr(exc, "response", None)
+                balance.check_error("exa", f"{exc} {resp.text[:200] if resp is not None else ''}",
+                                    resp.status_code if resp is not None else None)
                 return []
 
         return data_cache.cached("exa", body, 3 * data_cache.DAY, fetch) or []
@@ -212,6 +220,7 @@ class MarketResearchAgent:
 
         except Exception as exc:
             logger.error(f"خطأ أثناء استعلام Tavily عن «{query[:40]}»: {exc}")
+            balance.check_error("tavily", exc)
             return {"results": []}
 
     def supplementary_search(
