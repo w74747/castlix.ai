@@ -1,4 +1,4 @@
-"""اختبارات الأمان والإدخال/الإخراج: الصلاحية تفشل مغلقة، تنظيف أسماء الملفات، Gamma بالمحاكاة."""
+"""اختبارات الأمان والإدخال/الإخراج: الصلاحية تفشل مغلقة، تنظيف أسماء الملفات."""
 import datetime as dt
 import importlib
 
@@ -82,53 +82,3 @@ def test_cost_tracker_real_metering(monkeypatch, tmp_path):
     assert "مراحل واجهت مشاكل" in t.report_html()
     t.persist()
     assert (tmp_path / "c.jsonl").read_text(encoding="utf-8").count("\n") == 1
-
-
-def test_gamma_flow_with_mocks(monkeypatch):
-    import config
-    monkeypatch.setattr(config, "GAMMA_API_KEY", "k")
-    from agents import presentation as pres
-
-    calls = {"get": 0, "post_payload": None, "post_headers": None}
-
-    class R:
-        def __init__(self, code, data): 
-            self.status_code, self._d, self.ok, self.text = code, data, code < 400, str(data)
-        def json(self): 
-            return self._d
-
-    def fake_post(url, json=None, headers=None, timeout=None):
-        calls["post_payload"], calls["post_headers"] = json, headers
-        assert url == "https://public-api.gamma.app/v1.0/generations"
-        return R(201, {"generationId": "g1"})
-
-    def fake_get(url, headers=None, timeout=None):
-        calls["get"] += 1
-        assert url.endswith("/generations/g1")
-        return R(
-            200, 
-            {"status": "pending"} if calls["get"] < 2 else {
-                "status": "completed", 
-                "gammaUrl": "https://gamma.app/docs/x", 
-                "credits": {"deducted": 12}
-            }
-        )
-
-    monkeypatch.setattr(pres.requests, "post", fake_post)
-    monkeypatch.setattr(pres.requests, "get", fake_get)
-    monkeypatch.setattr(pres.time, "sleep", lambda s: None)
-    from utils.cost_tracker import CostTracker
-    t = CostTracker("T", 1)
-    out = pres.PresentationAgent().generate_pitch_deck(
-        "مشروع", 
-        "صحار", 
-        "1M", 
-        "ملخص", 
-        {"capex": 1e6, "payback": None, "min_dscr": None}, 
-        undocumented=5, 
-        tracker=t
-    )
-    assert out["url"] == "https://gamma.app/docs/x" and t.gamma_credits == 12
-    assert "X-API-KEY" in calls["post_headers"] and "Authorization" not in calls["post_headers"]
-    assert calls["post_payload"]["textMode"] == "generate" and calls["post_payload"]["inputText"]
-    assert "نسخة أولية" in calls["post_payload"]["inputText"]  # تحذير التوثيق يصل للعرض

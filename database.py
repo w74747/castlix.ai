@@ -68,7 +68,7 @@ class CostLog(Base):
     user_id = Column(BigInteger, index=True, nullable=False)
     tavily_credits = Column(Integer, default=0)
     llama_pages = Column(Integer, default=0)
-    gamma_credits = Column(Integer, default=0)
+    gamma_credits = Column(Integer, default=0)   # قديم (Gamma أُلغي)؛ يبقى العمود لتوافق الجداول القائمة
     llm_tokens = Column(Integer, default=0)
     total_cost_usd = Column(Float, default=0.0)
     stages = Column(JSON, nullable=True)

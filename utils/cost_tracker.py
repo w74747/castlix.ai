@@ -1,7 +1,7 @@
 """
 cost_tracker.py — تتبع تكلفة حقيقي متصل بقاعدة بيانات PostgreSQL والملف المحلي.
 
-يسجّل استهلاك كل مرحلة (Tavily, Perplexity, LlamaParse, Gamma, LLM) تلقائياً،
+يسجّل استهلاك كل مرحلة (Tavily, Perplexity, LlamaParse, LLM) تلقائياً،
 ويحفظ النتائج في جدول cost_logs في PostgreSQL بالإضافة للملف الاحتياطي costs.jsonl.
 """
 import json
@@ -28,7 +28,6 @@ class CostTracker:
     exa_calls: int = 0
     serpapi_calls: int = 0
     llama_pages: int = 0
-    gamma_credits: float = 0.0
     llm_in: int = 0
     llm_out: int = 0
     # لكل نموذج: [إدخال، إخراج، كتابة ذاكرة مؤقتة، قراءة ذاكرة مؤقتة]
@@ -53,9 +52,6 @@ class CostTracker:
 
     def add_llama_pages(self, pages: int) -> None:
         self.llama_pages += max(0, int(pages))
-
-    def add_gamma_credits(self, credits: float) -> None:
-        self.gamma_credits += float(credits or 0)
 
     def add_llm(self, tokens_in: int, tokens_out: int = 0, model: str = "",
                 cache_write: int = 0, cache_read: int = 0) -> None:
@@ -99,7 +95,6 @@ class CostTracker:
             "serpapi": self.serpapi_calls * p.get("serpapi_usd_per_call", 0.0),
             "perplexity": self.perplexity_calls * p.get("perplexity_usd_per_call", 0.005),
             "llamaparse": self.llama_pages * p.get("llama_usd_per_page", 0.003),
-            "gamma": self.gamma_credits * p.get("gamma_usd_per_credit", 0.0),
             "llm": sum(self.llm_cost_by_model().values()),
         }
 
@@ -111,7 +106,6 @@ class CostTracker:
         total = self.total_usd()
         omr = round(total * config.USD_TO_OMR, 4)
         failed = [f"{k}: {v}" for k, v in self.stages.items() if not v.startswith("ok")]
-        gamma_note = "" if config.PRICES.get("gamma_usd_per_credit") else " (سعر الكريدت غير مضبوط)"
         lines: List[str] = [
             "🔔 <b>تقرير استهلاك وتكلفة العملية</b>",
             "━━━━━━━━━━━━━━━",
@@ -124,7 +118,6 @@ class CostTracker:
             f"• SerpApi (خرائط Google): {self.serpapi_calls} طلب",
             f"• Perplexity: {self.perplexity_calls} طلب",
             f"• LlamaParse: {self.llama_pages} صفحة",
-            f"• Gamma: {self.gamma_credits:g} كريدت{gamma_note}",
             f"• LLM Tokens: {self.llm_in + self.llm_out:,} توكن",
         ]
         costs = self.llm_cost_by_model()
@@ -154,7 +147,6 @@ class CostTracker:
                     user_id=self.user_id,
                     tavily_credits=int(self.tavily_credits),
                     llama_pages=self.llama_pages,
-                    gamma_credits=int(self.gamma_credits),
                     llm_tokens=self.llm_in + self.llm_out,
                     total_cost_usd=total,
                     stages=self.stages
@@ -181,7 +173,6 @@ class CostTracker:
                 "tavily_credits": self.tavily_credits,
                 "perplexity_calls": self.perplexity_calls,
                 "llama_pages": self.llama_pages,
-                "gamma_credits": self.gamma_credits,
                 "llm_in": self.llm_in,
                 "llm_out": self.llm_out,
                 "llm_models": self.llm_models,

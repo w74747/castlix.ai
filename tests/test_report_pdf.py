@@ -70,7 +70,7 @@ def test_no_feasibility_or_confidential_wording():
         assert "مجد" not in recommend(code_v, 0.1, 0, 18)["verdict"]
     assert "Advisory" not in brand.COMPANY_NAME_AR + brand.COMPANY_NAME_EN
     root = pathlib.Path(__file__).resolve().parent.parent
-    for rel in ("bot.py", "utils/report_pdf.py"):
+    for rel in ("bot.py", "utils/report_pdf.py", "agents/presentation.py"):
         text = (root / rel).read_text(encoding="utf-8")
         strings = re.findall(r'"([^"\n]*)"', text)
         visible = [x for x in strings if re.search(r"دراسة جدوى|سري|Advisory|استشار", x)]

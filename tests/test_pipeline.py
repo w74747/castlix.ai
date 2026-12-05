@@ -14,7 +14,6 @@ def env(monkeypatch, tmp_path):
     importlib.reload(config)
     monkeypatch.setattr(config, "COST_LOG_PATH", str(tmp_path / "costs.jsonl"))
     monkeypatch.setattr(config, "TAVILY_API_KEY", "t")
-    monkeypatch.setattr(config, "GAMMA_API_KEY", None)
     monkeypatch.setenv("CASTLIX_OFFLINE", "1")
     return importlib.reload(bot), config, tmp_path
 
@@ -58,14 +57,15 @@ def test_full_pipeline_with_fake_market(env, monkeypatch):
     )
 
     names = [d["document"].name for d in sent["docs"]]
-    assert names == ["Castlix_Financial_Data.xlsx", "Castlix_Project_Data.pdf"]   # الإكسيل ثم الدراسة PDF
+    assert names == ["Castlix_Financial_Data.xlsx", "Castlix_Project_Data.pdf",   # الإكسيل ثم الملف PDF
+                     "Castlix_Presentation.pptx", "Castlix_Presentation.pdf"]   # ثم العرض بصيغتيه
     assert all(len(d["caption"]) < 200 for d in sent["docs"])    # التسمية اسم المشروع فقط، لا تفاصيل
     assert cache.acquire_lock(7)                                 # القفل حُرر للمستخدم
     cache.release_lock(7)
     assert (tmp / "costs.jsonl").exists()                        # التكلفة سُجلت فعلياً
     all_text = "\n".join(sent["msgs"])
     assert "تقرير استهلاك وتكلفة" in all_text                             # وصل تقرير التكلفة للإدارة
-    assert "presentation" in all_text or "skipped" in all_text   # العرض التقديمي تم تخطيه بوضوح لعدم وجود المفتاح
+    assert "presentation" not in all_text                       # العرض يُبنى داخلياً بلا مفتاح خارجي ولا يفشل
 
 
 def test_pipeline_survives_market_failure(env, monkeypatch):
@@ -91,7 +91,7 @@ def test_pipeline_survives_market_failure(env, monkeypatch):
             }
         )
     )
-    assert len(sent["docs"]) == 2                                # النموذج المالي والدراسة يُسلَّمان رغم فشل السوق
+    assert len(sent["docs"]) == 4                                # النموذج المالي والملف والعرض يُسلَّمان رغم فشل السوق
     assert cache.acquire_lock(7)                                 # تحرير القفل
     cache.release_lock(7)
     assert any("failed" in m for m in sent["msgs"])              # الفشل يظهر في السجلات وتقرير الإدارة بشفافية
