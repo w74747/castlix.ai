@@ -13,6 +13,7 @@ from typing import Any, Dict, Optional
 import requests
 
 import config
+from agents.finance_core import payback_text
 from utils import balance
 
 logger = logging.getLogger("CastlixPresentationAgent")
@@ -38,7 +39,7 @@ class PresentationAgent:
         return "غير متاح" if v is None else f"{v:.1%}"
 
     def _figures_block(self, m: Dict[str, Any], undocumented: int, total: int) -> str:
-        payback = "أكثر من 5 سنوات" if m.get("payback") is None else f"{m['payback']:.1f} سنة"
+        payback = payback_text(m)
         dscr = "غير متاح" if m.get("min_dscr") is None else f"{m['min_dscr']:.2f}x"
         return (
             f"- رأس المال: {self._fmt_money(m.get('capex'))}\n"

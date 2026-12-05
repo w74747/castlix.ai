@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
-from agents.finance_core import describe_reverse
+from agents.finance_core import describe_reverse, payback_text
 from utils.damodaran import INDUSTRIES
 from utils.llm_gateway import LLMGateway, ask_json
 
@@ -136,7 +136,7 @@ def metrics_block(metrics: Dict[str, Any], scenarios: Dict[str, Dict[str, Any]],
         f"- IRR المشروع: {_fmt_pct(metrics.get('irr_tv'))}؛ IRR حملة الأسهم: {_fmt_pct(metrics.get('irr_equity'))}؛ معدل الخصم: {_fmt_pct(wacc)}",
         f"- حصة القيمة النهائية من NPV: {_fmt_pct(metrics.get('tv_share'))}"
         + ("؛ تنبيه: NPV خلال 5 سنوات سالب، فالنتيجة الموجبة كلها من القيمة النهائية" if metrics.get("tv_dependent") else ""),
-        f"- فترة الاسترداد: {'أكثر من 5 سنوات' if pb is None else f'{pb:.1f} سنة'}",
+        f"- فترة الاسترداد: {payback_text(metrics)}",
         f"- أدنى DSCR: {'غير متاح' if metrics.get('min_dscr') is None else f'{metrics['min_dscr']:.2f}x'}",
         f"- استغلال التعادل: {_fmt_pct(metrics.get('break_even_util'))}",
         f"- الفرضيات الموثقة بمصدر: {total - undocumented} من {total}",
