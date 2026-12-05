@@ -42,6 +42,47 @@ DEFAULT_ORDER: List[str] = [
 ]
 # عمق التفكير لـ Claude: low | medium | high | xhigh | max
 CLAUDE_EFFORT = _env("CLAUDE_EFFORT", "high")
+
+# مستويات المهام (خفض التكلفة مع حفظ الجودة):
+# * heavy: الكتابة التحليلية والأرقام والتدقيق — Opus بالجهد الكامل (جودة المخرج النهائي).
+# * light: مهام منظمة قصيرة (التخطيط، المخاطر، المعلومات الناقصة، قراءة الصور) — Sonnet بنصف السعر.
+# * fast: فهم رسائل العميل وتحويلها إلى حقول — Haiku، أرخص بنحو 40 مرة من Opus.
+# كل نموذج وجهد قابل للتغيير من Railway؛ ولإرجاع كل شيء إلى Opus: CLAUDE_MODEL_LIGHT و CLAUDE_MODEL_FAST = claude-opus-5-5.
+TIERS = ("heavy", "light", "fast")
+TIER_MODELS: Dict[str, str] = {
+    "heavy": DEFAULT_MODELS["claude"],
+    "light": _env("CLAUDE_MODEL_LIGHT", "claude-sonnet-5-5"),
+    "fast": _env("CLAUDE_MODEL_FAST", "claude-haiku-5-5"),
+}
+TIER_EFFORT: Dict[str, str] = {
+    "heavy": CLAUDE_EFFORT,
+    "light": _env("CLAUDE_EFFORT_LIGHT", "medium"),
+    "fast": _env("CLAUDE_EFFORT_FAST", "low"),
+}
+# النماذج التي تقبل fallbacks="default" من الخادم (Haiku لا يقبلها)
+_FALLBACK_PREFIXES = ("claude-opus-5", "claude-sonnet-5-5", "claude-fable-5", "claude-mythos-5")
+
+
+def claude_model_for(tier: str) -> str:
+    return TIER_MODELS.get(tier) or TIER_MODELS["heavy"]
+
+
+def _supports_fallbacks(model: str) -> bool:
+    return model.startswith(_FALLBACK_PREFIXES)
+
+
+def _track_claude(tracker, res, model: str) -> None:
+    """تسجيل استهلاك Claude مع اسم النموذج الفعلي وتوكنز التخزين المؤقت (لحساب تكلفة دقيق)."""
+    u = getattr(res, "usage", None)
+    if not (tracker and u):
+        return
+    used = getattr(res, "model", None) or model
+    try:
+        tracker.add_llm(u.input_tokens or 0, u.output_tokens or 0, model=used,
+                        cache_write=getattr(u, "cache_creation_input_tokens", 0) or 0,
+                        cache_read=getattr(u, "cache_read_input_tokens", 0) or 0)
+    except TypeError:  # متتبع قديم بلا هذه المعاملات
+        tracker.add_llm(u.input_tokens or 0, u.output_tokens or 0)
 # مع Claude يُحتسب التفكير الداخلي ضمن max_tokens، لذا نعطيه سقفاً واسعاً (البث يمنع انتهاء المهلة).
 DEFAULT_MAX_TOKENS = int(_env("LLM_MAX_TOKENS", "32000"))
 # المزودون الآخرون يرفضون عادة سقوفاً أعلى من هذا
@@ -92,12 +133,15 @@ def parse_json_loose(raw: str) -> Dict[str, Any]:
         return json.loads(fixed)
 
 
-def ask_json(gateway, prompt: str, system_prompt: str, tracker=None, max_tokens: Optional[int] = None) -> Dict[str, Any]:
+def ask_json(gateway, prompt: str, system_prompt: str, tracker=None, max_tokens: Optional[int] = None,
+             tier: str = "heavy") -> Dict[str, Any]:
     """طلب JSON من أي بوابة: تستخدم generate_json إن وُجدت (مع وضع JSON والتبديل عند رد تالف)، وإلا تحلل الرد بتسامح."""
+    kw = {"tier": tier} if tier != "heavy" else {}   # بوابات الاختبار البسيطة لا تعرف المستويات
     if hasattr(gateway, "generate_json"):
-        return gateway.generate_json(prompt=prompt, system_prompt=system_prompt, tracker=tracker, max_tokens=max_tokens)
+        return gateway.generate_json(prompt=prompt, system_prompt=system_prompt, tracker=tracker, max_tokens=max_tokens,
+                                     **kw)
     return parse_json_loose(gateway.generate_with_failover(prompt=prompt, system_prompt=system_prompt,
-                                                           tracker=tracker, max_tokens=max_tokens))
+                                                           tracker=tracker, max_tokens=max_tokens, **kw))
 
 
 class LLMGateway:
@@ -126,27 +170,55 @@ class LLMGateway:
     def available_any(self) -> bool:
         return any(self.available(p) for p in DEFAULT_MODELS)
 
-    def _call_claude(self, prompt: str, system_prompt: str, model: str, max_tokens: int, tracker) -> str:
+    @staticmethod
+    def _claude_messages(prompt: str, shared_context: Optional[str]) -> List[Dict[str, Any]]:
+        # السياق المشترك (المقتطفات ومؤشرات النموذج) يأتي أولاً بعلامة تخزين مؤقت، فتقرؤه الطلبات التالية
+        # بـ 5% من سعر الإدخال بدل إعادة دفعه كاملاً لكل وكيل.
+        if not shared_context:
+            return [{"role": "user", "content": prompt}]
+        return [{"role": "user", "content": [
+            {"type": "text", "text": shared_context, "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": prompt},
+        ]}]
+
+    def _claude_kwargs(self, model: str, max_tokens: int, system_prompt: str, effort: str) -> Dict[str, Any]:
+        kw: Dict[str, Any] = {"model": model, "max_tokens": max_tokens, "system": system_prompt,
+                              "output_config": {"effort": effort}}
+        if _supports_fallbacks(model):
+            # fallbacks="default": إن رفض النموذج الطلب لسبب سلامة يعيد الخادم المحاولة بنموذج بديل تلقائياً.
+            kw.update(betas=["server-side-fallback-2026-07-01"], fallbacks="default")
+        return kw
+
+    def _call_claude(self, prompt: str, system_prompt: str, model: str, max_tokens: int, tracker,
+                     effort: Optional[str] = None, shared_context: Optional[str] = None) -> str:
         # البث (stream) يمنع انتهاء مهلة HTTP مع المخرجات الطويلة.
-        # fallbacks="default": إن رفض النموذج الطلب لسبب سلامة يعيد الخادم المحاولة بنموذج بديل تلقائياً.
-        with self.claude_client.beta.messages.stream(
-            model=model,
-            max_tokens=max_tokens,
-            system=system_prompt,
-            messages=[{"role": "user", "content": prompt}],
-            output_config={"effort": CLAUDE_EFFORT},
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
-        ) as stream:
+        kw = self._claude_kwargs(model, max_tokens, system_prompt, effort or CLAUDE_EFFORT)
+        api = self.claude_client.beta.messages if "betas" in kw else self.claude_client.messages
+        with api.stream(messages=self._claude_messages(prompt, shared_context), **kw) as stream:
             res = stream.get_final_message()
 
         if res.stop_reason == "refusal":
             raise RuntimeError("رفض النموذج الطلب (refusal)")
         if res.stop_reason == "max_tokens":
             logger.warning("انقطع رد Claude عند حد max_tokens=%s؛ النص قد يكون ناقصاً", max_tokens)
-        if tracker and res.usage:
-            tracker.add_llm(res.usage.input_tokens or 0, res.usage.output_tokens or 0)
+        _track_claude(tracker, res, model)
         return "".join(b.text for b in res.content if getattr(b, "type", "") == "text")
+
+    def prewarm(self, system_prompt: str, shared_context: str, tier: str = "heavy", tracker=None) -> bool:
+        """يكتب السياق المشترك في الذاكرة المؤقتة قبل إطلاق الوكلاء بالتوازي (max_tokens=0، بلا مخرجات).
+        بدونه تدفع الطلبات المتوازية كلها السعر الكامل لأن أياً منها لا يقرأ ما يكتبه الآخر."""
+        if not shared_context or not self._usable("claude") or (DEFAULT_ORDER and DEFAULT_ORDER[0] != "claude"):
+            return False
+        model = claude_model_for(tier)
+        kw = self._claude_kwargs(model, 0, system_prompt, TIER_EFFORT.get(tier, CLAUDE_EFFORT))
+        api = self.claude_client.beta.messages if "betas" in kw else self.claude_client.messages
+        try:
+            res = api.create(messages=self._claude_messages("warmup", shared_context), **kw)
+            _track_claude(tracker, res, model)
+            return True
+        except Exception as exc:  # noqa: BLE001 — التسخين تحسين فقط ولا يوقف العمل
+            logger.info("تعذر تسخين الذاكرة المؤقتة (%s)؛ المتابعة بدونه", str(exc)[:160])
+            return False
 
     def _call_openai_compatible(
         self, provider: str, prompt: str, system_prompt: str, model: str,
@@ -164,7 +236,10 @@ class LLMGateway:
             **kw,
         )
         if tracker and res.usage:
-            tracker.add_llm(res.usage.prompt_tokens or 0, res.usage.completion_tokens or 0)
+            try:
+                tracker.add_llm(res.usage.prompt_tokens or 0, res.usage.completion_tokens or 0, model=model)
+            except TypeError:  # متتبع قديم بلا اسم النموذج
+                tracker.add_llm(res.usage.prompt_tokens or 0, res.usage.completion_tokens or 0)
         choice = res.choices[0]
         content = choice.message.content or ""
         if not content.strip():
@@ -184,20 +259,30 @@ class LLMGateway:
         max_tokens: Optional[int] = None,
         tracker=None,
         json_mode: bool = False,
+        tier: str = "heavy",
+        shared_context: Optional[str] = None,
     ) -> str:
         provider = provider.lower()
         if provider not in DEFAULT_MODELS:
             raise ValueError(f"مزود غير معروف: {provider}")
         if not self.available(provider):
             raise ValueError(f"مفتاح {provider} غير مهيأ")
-        m = model or DEFAULT_MODELS[provider]
         mt = max_tokens or DEFAULT_MAX_TOKENS
         if provider == "claude":
-            content = self._call_claude(prompt, system_prompt, m, mt, tracker)
+            m = model or claude_model_for(tier)
+            content = self._call_claude(prompt, system_prompt, m, mt, tracker,
+                                        effort=TIER_EFFORT.get(tier, CLAUDE_EFFORT), shared_context=shared_context)
         else:
-            content = self._call_openai_compatible(provider, prompt, system_prompt, m, temperature, mt, tracker,
+            # المزودون البديلون بلا مستويات: نموذج واحد، والسياق المشترك يُلصق قبل الطلب
+            m = model or DEFAULT_MODELS[provider]
+            full = f"{shared_context}\n\n{prompt}" if shared_context else prompt
+            content = self._call_openai_compatible(provider, full, system_prompt, m, temperature, mt, tracker,
                                                    json_mode=json_mode)
         return content.strip()
+
+    @staticmethod
+    def _model_label(p: str, tier: str) -> str:
+        return claude_model_for(tier) if p == "claude" else DEFAULT_MODELS.get(p, "")
 
     def _usable(self, p: str) -> bool:
         d = _DOWN.get(p)
@@ -225,8 +310,11 @@ class LLMGateway:
         preferred_order: Optional[List[str]] = None,
         tracker=None,
         max_tokens: Optional[int] = None,
+        tier: str = "heavy",
+        shared_context: Optional[str] = None,
     ) -> str:
-        """تجربة المزودين تباعاً؛ إذا تعثر الأول ينتقل فوراً للثاني لضمان عدم توقف النظام."""
+        """تجربة المزودين تباعاً؛ إذا تعثر الأول ينتقل فوراً للثاني لضمان عدم توقف النظام.
+        tier يحدد نموذج Claude وجهده (heavy | light | fast)، وshared_context سياق مشترك يُخزَّن مؤقتاً."""
         order = preferred_order or DEFAULT_ORDER
         last_error: Optional[Exception] = None
 
@@ -234,8 +322,9 @@ class LLMGateway:
             if not self._usable(p):
                 continue
             try:
-                logger.info("استدعاء النموذج عبر %s (%s)", p, DEFAULT_MODELS.get(p))
-                return self._call_single(p, prompt, system_prompt, tracker=tracker, max_tokens=max_tokens)
+                logger.info("استدعاء النموذج عبر %s (%s)", p, self._model_label(p, tier))
+                return self._call_single(p, prompt, system_prompt, tracker=tracker, max_tokens=max_tokens,
+                                         tier=tier, shared_context=shared_context)
             except Exception as e:  # noqa: BLE001 — أي فشل ينقلنا للمزود التالي
                 logger.warning("تعذر الاستدعاء عبر %s (%s: %s)؛ الانتقال للمزود التالي", p, type(e).__name__, str(e)[:200])
                 self._mark_failure(p, e, tracker)
@@ -250,6 +339,8 @@ class LLMGateway:
         tracker=None,
         max_tokens: Optional[int] = None,
         preferred_order: Optional[List[str]] = None,
+        tier: str = "heavy",
+        shared_context: Optional[str] = None,
     ) -> Dict[str, Any]:
         """مثل generate_with_failover لكن يضمن JSON صالحاً: وضع JSON لدى المزودين المتوافقين مع OpenAI،
         وتحليل متسامح، وإن جاء الرد تالفاً يُعاد الطلب مرة على المزود نفسه ثم ينتقل للتالي."""
@@ -261,9 +352,9 @@ class LLMGateway:
                 continue
             for attempt in range(2):
                 try:
-                    logger.info("استدعاء النموذج عبر %s (%s) [JSON]", p, DEFAULT_MODELS.get(p))
+                    logger.info("استدعاء النموذج عبر %s (%s) [JSON]", p, self._model_label(p, tier))
                     raw = self._call_single(p, prompt, sys_json, tracker=tracker, max_tokens=max_tokens,
-                                            json_mode=p != "claude")
+                                            json_mode=p != "claude", tier=tier, shared_context=shared_context)
                     return parse_json_loose(raw)
                 except (ValueError, json.JSONDecodeError) as e:
                     logger.warning("رد %s ليس JSON صالحاً (محاولة %d): %s", p, attempt + 1, str(e)[:120])

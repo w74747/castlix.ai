@@ -31,6 +31,8 @@ class CostTracker:
     gamma_credits: float = 0.0
     llm_in: int = 0
     llm_out: int = 0
+    # لكل نموذج: [إدخال، إخراج، كتابة ذاكرة مؤقتة، قراءة ذاكرة مؤقتة]
+    llm_models: Dict[str, List[int]] = field(default_factory=dict)
     stages: Dict[str, str] = field(default_factory=dict)   # اسم المرحلة -> ok | failed: سبب | skipped: سبب
     started: float = field(default_factory=time.time)
 
@@ -55,13 +57,35 @@ class CostTracker:
     def add_gamma_credits(self, credits: float) -> None:
         self.gamma_credits += float(credits or 0)
 
-    def add_llm(self, tokens_in: int, tokens_out: int = 0) -> None:
-        self.llm_in += int(tokens_in)
+    def add_llm(self, tokens_in: int, tokens_out: int = 0, model: str = "",
+                cache_write: int = 0, cache_read: int = 0) -> None:
+        self.llm_in += int(tokens_in) + int(cache_write) + int(cache_read)
         self.llm_out += int(tokens_out)
+        row = self.llm_models.setdefault(model or "other", [0, 0, 0, 0])
+        for i, v in enumerate((tokens_in, tokens_out, cache_write, cache_read)):
+            row[i] += int(v or 0)
 
     def add_tokens(self, total_tokens: int) -> None:
         """تسجيل إجمالي التوكنز المباشر لنماذج مثل DeepSeek و Grok و Claude."""
-        self.llm_in += int(total_tokens)
+        self.add_llm(int(total_tokens))
+
+    @staticmethod
+    def _model_price(model: str):
+        p = config.PRICES
+        default = (p.get("llm_usd_per_mtok_in", 4.0), p.get("llm_usd_per_mtok_out", 20.0), None)
+        prices = getattr(config, "LLM_MODEL_PRICES", {})
+        for name, price in prices.items():   # يطابق أيضاً الأسماء بلاحقة (مثل claude-sonnet-5-5-xyz)
+            if model == name or model.startswith(name):
+                return price
+        return default
+
+    def llm_cost_by_model(self) -> Dict[str, float]:
+        out: Dict[str, float] = {}
+        for model, (t_in, t_out, c_w, c_r) in self.llm_models.items():
+            p_in, p_out, p_read = self._model_price(model)
+            p_read = p_in * 0.1 if p_read is None else p_read
+            out[model] = (t_in * p_in + t_out * p_out + c_w * p_in * 1.25 + c_r * p_read) / 1e6
+        return out
 
     def stage(self, name: str, status: str) -> None:
         self.stages[name] = status
@@ -76,10 +100,7 @@ class CostTracker:
             "perplexity": self.perplexity_calls * p.get("perplexity_usd_per_call", 0.005),
             "llamaparse": self.llama_pages * p.get("llama_usd_per_page", 0.003),
             "gamma": self.gamma_credits * p.get("gamma_usd_per_credit", 0.0),
-            "llm": (
-                self.llm_in / 1e6 * p.get("llm_usd_per_mtok_in", 4.0) +
-                self.llm_out / 1e6 * p.get("llm_usd_per_mtok_out", 20.0)
-            ),
+            "llm": sum(self.llm_cost_by_model().values()),
         }
 
     def total_usd(self) -> float:
@@ -105,6 +126,12 @@ class CostTracker:
             f"• LlamaParse: {self.llama_pages} صفحة",
             f"• Gamma: {self.gamma_credits:g} كريدت{gamma_note}",
             f"• LLM Tokens: {self.llm_in + self.llm_out:,} توكن",
+        ]
+        costs = self.llm_cost_by_model()
+        for model, (t_in, t_out, c_w, c_r) in sorted(self.llm_models.items(), key=lambda kv: -costs.get(kv[0], 0)):
+            cache = f"، ذاكرة مؤقتة {c_r:,} قراءة/{c_w:,} كتابة" if (c_w or c_r) else ""
+            lines.append(f"   ◦ {esc(model)}: {t_in:,} إدخال / {t_out:,} إخراج{cache} = ${costs.get(model, 0):.4f}")
+        lines += [
             "━━━━━━━━━━━━━━━",
             f"💰 <b>إجمالي التكلفة: ${total} (~{omr} OMR)</b>",
         ]
@@ -157,6 +184,7 @@ class CostTracker:
                 "gamma_credits": self.gamma_credits,
                 "llm_in": self.llm_in,
                 "llm_out": self.llm_out,
+                "llm_models": self.llm_models,
                 "usd_est": total,
                 "stages": self.stages,
             }
