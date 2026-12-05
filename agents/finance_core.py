@@ -11,7 +11,7 @@ finance_core.py — النواة الحسابية للنموذج المالي (�
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 HORIZON = 5  # عدد سنوات التشغيل الصريحة (السنة 0 = الاستثمار)
 
@@ -134,6 +134,12 @@ def run_model(p: Params) -> Dict:
         if cum[t - 1] < 0 <= cum[t]:
             payback = (t - 1) + (-cum[t - 1]) / fcf[t]
             break
+    # إن لم يُسترد رأس المال خلال الأفق: تقدير بامتداد تدفق السنة الأخيرة ثابتاً بلا نمو (تقدير متحفظ)،
+    # حتى لا تظهر كل النتائج «أكثر من 5 سنوات» دون رقم. None إن كان التدفق الأخير غير موجب أو تجاوز 30 سنة.
+    payback_est: Optional[float] = payback
+    if payback is None and fcf[n] > 0 and cum[n] < 0:
+        est = n + (-cum[n]) / fcf[n]
+        payback_est = est if est <= 30 else None
 
     dscr_vals = [d for d in dscr[1:] if d is not None]
     margin_y3 = ebitda[3] / rev[3] if rev[3] else 0.0
@@ -157,6 +163,7 @@ def run_model(p: Params) -> Dict:
             "irr_tv": irr(fcf_tv),
             "irr_equity": irr(eq),
             "payback": payback,  # None => أكثر من 5 سنوات
+            "payback_est": payback_est,  # مثل payback، وبعد الأفق تقدير بامتداد تدفق السنة 5
             "min_dscr": min(dscr_vals) if dscr_vals else None,
             "avg_dscr": (sum(dscr_vals) / len(dscr_vals)) if dscr_vals else None,
             "ebitda_margin_y3": margin_y3,
@@ -314,6 +321,16 @@ def reverse_sensitivity(p: Params, top: int = 3, drop: float = 0.30) -> List[Dic
                 row["base_value"] + c if kind == "pts" else row["base_value"] * (1 + c))
         out.append(row)
     return out
+
+
+def payback_text(m: Dict[str, Any]) -> str:
+    """نص فترة الاسترداد: داخل الأفق رقم محسوب، وبعده تقدير موسوم، وإلا «لا يُسترد»."""
+    pb, est = m.get("payback"), m.get("payback_est")
+    if pb is not None:
+        return f"{pb:.1f} سنة"
+    if est is not None:
+        return f"نحو {est:.1f} سنة (تقدير بامتداد تدفق السنة {HORIZON})"
+    return f"أكثر من {HORIZON} سنوات (لا يُسترد بتدفق السنة {HORIZON})"
 
 
 def describe_reverse(r: Dict, which: str = "npv_drop", drop: float = 0.30) -> str:

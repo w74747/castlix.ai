@@ -76,7 +76,7 @@ def test_excel_matches_python(scenario, key):
             7: "irr_explicit", 
             8: "irr_tv", 
             9: "irr_equity",
-            10: "payback", 
+            10: "payback_est", 
             11: "min_dscr", 
             12: "avg_dscr", 
             13: "ebitda_margin_y3", 
@@ -94,3 +94,36 @@ def test_auto_estimate_phrases():
     for text in ("تقدير آلي حسب معايير السوق", "غير محدد"):
         val, note = parse_capital(text)
         assert val is None and "تقدير" in note
+
+
+def test_payback_estimated_beyond_horizon():
+    from agents.finance_core import payback_text
+    items = default_assumptions(1_000_000, "u", {"var_cost": {"base": 70}})
+    p = params_for(items, "base")
+    m = run_model(p)
+    s = m["series"]
+    est = m["metrics"]["payback_est"]
+    assert m["metrics"]["payback"] is None and est > 5
+    assert abs(est - (5 - s["cum"][5] / s["fcf"][5])) < 1e-9
+    assert "تقدير" in payback_text(m["metrics"])
+    # رأس مال ضخم مقابل التدفق: لا يُسترد خلال 30 سنة
+    big = run_model(p.__class__(**{**p.__dict__, "capex": p.capex * 50}))["metrics"]
+    assert big["payback"] is None and big["payback_est"] is None
+    assert "لا يُسترد" in payback_text(big)
+    # داخل الأفق: payback_est = payback
+    small = run_model(p.__class__(**{**p.__dict__, "capex": p.capex * 0.2}))["metrics"]
+    assert small["payback"] is not None and small["payback_est"] == small["payback"]
+
+
+@pytest.mark.skipif(not RECALC, reason="RECALC_CMD غير مضبوط (يتطلب LibreOffice)")
+def test_excel_payback_beyond_horizon_matches_python():
+    agent = FinancialModelingAgent()
+    wb, items, _, _ = agent.build_workbook("مصنع", "صحار", "1 مليون دولار", {"var_cost": {"base": 70}})
+    m = run_model(params_for(items, "base"))["metrics"]
+    assert m["payback"] is None and m["payback_est"] > 5      # يتجاوز الأفق فعلاً
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "m.xlsx")
+        wb.save(path)
+        _recalc(path)
+        xl = load_workbook(path, data_only=True)["Summary"]["B10"].value
+    assert abs(xl - m["payback_est"]) < 1e-6, (xl, m["payback_est"])

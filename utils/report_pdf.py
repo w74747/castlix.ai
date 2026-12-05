@@ -850,6 +850,16 @@ def _qty(v: float) -> str:
     return f"{v:,.0f}" if float(v).is_integer() or abs(v) >= 100 else f"{v:,.2f}".rstrip("0").rstrip(".")
 
 
+def _payback_card(m: Dict[str, Any]) -> Tuple[str, str]:
+    """بطاقة الاسترداد: رقم محسوب داخل الأفق، أو تقدير موسوم بعده، أو «لا يُسترد»."""
+    pb, est = m.get("payback"), m.get("payback_est")
+    if pb is not None:
+        return "فترة الاسترداد", f"{pb:.1f} سنة"
+    if est is not None:
+        return "فترة الاسترداد (تقديرية)", f"نحو {est:.1f} سنة"
+    return "فترة الاسترداد", "لا يُسترد خلال 30 سنة"
+
+
 def _capex_block(bd: Optional[Dict[str, Any]], W: float) -> List[Flowable]:
     """جدول تفصيل رأس المال بنداً بنداً (من agents/capex_agent)، مع إحالة كل سعر إلى مصدره."""
     if not bd or not bd.get("items"):
@@ -997,7 +1007,7 @@ def build_project_pdf(
             ("رأس المال (دولار)", _money(metrics.get("capex"))),
             ("صافي القيمة الحالية (دولار)", _money(metrics.get("npv_tv"))),
             ("معدل العائد الداخلي", _pct(metrics.get("irr_tv"))),
-            ("فترة الاسترداد", "أكثر من 5 سنوات" if pb is None else f"{pb:.1f} سنة"),
+            _payback_card(metrics),
         ], W), Spacer(1, 12)]
         if draft is not None and draft.executive:
             story += render_markdown(draft.executive, W)

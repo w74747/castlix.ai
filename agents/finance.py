@@ -449,7 +449,11 @@ def _sheet_summary(wb: Workbook, project: str, location: str, capital_note: str)
         (7, "IRR المشروع — 5 سنوات بدون قيمة نهائية", f'=IFERROR(IRR(Model!C{R["fcf"]}:{last}{R["fcf"]}),"n/a")', NF_PCT, "n/a = لا يوجد تغيّر إشارة"),
         (8, "IRR المشروع — شاملاً القيمة النهائية", f'=IFERROR(IRR(Model!C{R["fcf_tv"]}:{last}{R["fcf_tv"]}),"n/a")', NF_PCT, "قارنه بمعدل الخصم"),
         (9, "IRR حملة الأسهم", f'=IFERROR(IRR(Model!C{R["eq"]}:{last}{R["eq"]}),"n/a")', NF_PCT, "بعد الدين والفوائد"),
-        (10, "فترة الاسترداد (سنة)", f'=IF(SUM(Model!D{R["pb"]}:{last}{R["pb"]})=0,"> 5",SUM(Model!D{R["pb"]}:{last}{R["pb"]}))', "0.0", "بدون قيمة نهائية"),
+        (10, "فترة الاسترداد (سنة)",
+         f'=IF(SUM(Model!D{R["pb"]}:{last}{R["pb"]})>0,SUM(Model!D{R["pb"]}:{last}{R["pb"]}),'
+         f'IF(AND(Model!{last}{R["fcf"]}>0,Model!{last}{R["cum"]}<0,{HORIZON}-Model!{last}{R["cum"]}/Model!{last}{R["fcf"]}<=30),'
+         f'{HORIZON}-Model!{last}{R["cum"]}/Model!{last}{R["fcf"]},"> 30"))', "0.0",
+         f"بدون قيمة نهائية؛ ما بعد السنة {HORIZON} تقدير بامتداد تدفق السنة {HORIZON} ثابتاً"),
         (11, "أدنى DSCR", f'=IF(COUNT(Model!D{R["dscr"]}:{last}{R["dscr"]})=0,"n/a",MIN(Model!D{R["dscr"]}:{last}{R["dscr"]}))', NF_X, "البنوك تطلب عادة ≥ 1.2–1.3x"),
         (12, "متوسط DSCR", f'=IF(COUNT(Model!D{R["dscr"]}:{last}{R["dscr"]})=0,"n/a",AVERAGE(Model!D{R["dscr"]}:{last}{R["dscr"]}))', NF_X, ""),
         (13, "هامش EBITDA — السنة 3", f"=Model!F{R['margin']}", NF_PCT, ""),
@@ -507,7 +511,7 @@ def _sheet_sensitivity(wb: Workbook, items: List[Assumption]) -> Dict[str, Any]:
         ("NPV بدون قيمة نهائية (USD)", "npv_explicit", NF_USD),
         ("IRR المشروع شاملاً القيمة النهائية", "irr_tv", NF_PCT),
         ("IRR حملة الأسهم", "irr_equity", NF_PCT),
-        ("فترة الاسترداد (سنة)", "payback", "0.0"),
+        ("فترة الاسترداد (سنة؛ بعد 5 تقديرية)", "payback_est", "0.0"),
         ("أدنى DSCR", "min_dscr", NF_X),
         ("إيراد السنة 5 (USD)", "revenue_y5", NF_USD),
         ("EBITDA السنة 5 (USD)", "ebitda_y5", NF_USD),
@@ -516,7 +520,7 @@ def _sheet_sensitivity(wb: Workbook, items: List[Assumption]) -> Dict[str, Any]:
         _put(ws, f"A{i}", label, F_TXT)
         for col, name in zip("BCD", ("Base", "Downside", "Upside")):
             v = scen[name][key]
-            _put(ws, f"{col}{i}", v if v is not None else ("> 5" if key == "payback" else "n/a"),
+            _put(ws, f"{col}{i}", v if v is not None else ("> 30" if key == "payback_est" else "n/a"),
                  F_TXT, fmt, align="right")
 
     base_p = params_for(items, "base")
