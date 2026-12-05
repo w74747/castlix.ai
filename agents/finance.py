@@ -26,7 +26,7 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
-from agents.finance_core import HORIZON, Params, grid_price_volume, run_model, tornado
+from agents.finance_core import HORIZON, Params, grid_price_volume, reverse_sensitivity, run_model, tornado
 
 logger = logging.getLogger("CastlixFinanceAgent")
 
@@ -545,10 +545,30 @@ def _sheet_sensitivity(wb: Workbook, items: List[Assumption]) -> Dict[str, Any]:
         _put(ws, f"B{rr}", row["low"], F_TXT, NF_USD)
         _put(ws, f"C{rr}", row["high"], F_TXT, NF_USD)
         _put(ws, f"D{rr}", row["swing"], F_BOLD, NF_USD)
+
+    rev = reverse_sensitivity(base_p)
+    v0 = t0 + 2 + len(tor) + 2
+    ws[f"A{v0}"].value = "الحساسية العكسية — التغير اللازم في أهم 3 افتراضات حتى ينخفض المؤشر 30% أو يبلغ NPV الصفر"
+    ws[f"A{v0}"].font = F_BOLD
+    _hdr(ws, v0 + 1, ["الافتراض", "القيمة الأساسية", "انخفاض NPV 30%", "انخفاض IRR 30%", "NPV = صفر"])
+    for i, r in enumerate(rev):
+        rr = v0 + 2 + i
+        _put(ws, f"A{rr}", r["label"], F_TXT)
+        pts = r["kind"] == "pts"
+        _put(ws, f"B{rr}", r["base_value"], F_TXT, NF_PCT if pts else "#,##0.00")
+        for col, k in zip("CDE", ("npv_drop", "irr_drop", "npv_zero")):
+            c = r[k]
+            if c is None:
+                _put(ws, f"{col}{rr}", "لا يبلغه", F_TXT, align="right")
+            else:
+                _put(ws, f"{col}{rr}", (f"{c * 100:+.1f} نقطة" if pts else f"{c:+.0%}"), F_TXT, align="right")
+    ws[f"A{v0 + 2 + len(rev)}"].value = ("كل خلية = التغير في الافتراض (نسبة، أو نقاط مئوية لمعدل الخصم) الذي يكفي لبلوغ الحد، "
+                                         "مع ثبات بقية الافتراضات. \"لا يبلغه\" = لا يبلغ الحد ضمن نطاق معقول.")
+    ws[f"A{v0 + 2 + len(rev)}"].font = F_NOTE
     ws.column_dimensions["A"].width = 46
     for col in "BCDEF":
         ws.column_dimensions[col].width = 18
-    return {"scenarios": scen, "tornado": tor}
+    return {"scenarios": scen, "tornado": tor, "reverse": rev}
 
 
 # ---------------------------------------------------------------------------
@@ -564,6 +584,7 @@ class FinanceResult:
     warnings: List[str]
     capital_usd: float
     tornado: List[Dict[str, Any]] = field(default_factory=list)
+    reverse: List[Dict[str, Any]] = field(default_factory=list)       # الحساسية العكسية لأهم 3 افتراضات
     assumptions: List[Dict[str, Any]] = field(default_factory=list)  # سجل الفرضيات للتقرير
 
 
@@ -635,6 +656,7 @@ class FinancialModelingAgent:
             warnings=warnings,
             capital_usd=base["capex"],
             tornado=sens.get("tornado", []),
+            reverse=sens.get("reverse", []),
             assumptions=[
                 {"id": a.id, "key": a.key, "label": a.label, "unit": a.unit, "base": a.base, "down": a.down,
                  "up": a.up, "fmt": a.fmt, "source": a.source, "confidence": a.confidence}
