@@ -50,6 +50,12 @@ from utils.country_data import resolve_country
 from utils.report_pdf import build_project_pdf, short_title
 from utils.fao_data import crop_findings, enabled as fao_enabled, resolve_items as resolve_fao_items
 from utils.imf_data import imf_findings
+from utils.commodity_prices import price_findings, select as select_commodities
+from utils.country_data import COUNTRY_EN
+from utils.data_age import mark_stale, stale_note
+from utils.sector_sources import classify as classify_sectors, sector_queries, source_plan
+from utils.usda_psd import psd_findings, select as select_psd
+from utils.wb_sector import wb_sector_findings
 from utils.tariff_data import tariff_findings
 from utils.trade_data import M49, normalize_hs, trade_findings
 from agents.verifier import verify_overrides
@@ -397,6 +403,18 @@ def official_findings(project: str, location: str, plan: Dict[str, Any], tracker
             return []
 
     out += step("imf", imf_findings, iso3, name_ar)
+    # مصادر حسب قطاع المشروع (utils/sector_sources): مؤشرات البنك الدولي، أسعار السلع، USDA PSD
+    keys = classify_sectors(project, plan)
+    sp = source_plan(keys)
+    tracker.stage("sectors", f"ok: {', '.join(keys) or 'عام'}")
+    out += step("wb_sector", wb_sector_findings, iso3, c.get("iso2"), name_ar, sp["wb"], sp["labels"])
+    hint = " ".join([project] + [str(x) for x in plan.get("raw_materials") or []])
+    commodities = select_commodities(hint, sp["pink"])
+    if commodities:
+        out += step("pinksheet", price_findings, commodities)
+    psd_keys = select_psd(project)
+    if psd_keys and (sp["psd"] or keys == []):
+        out += step("usda_psd", psd_findings, iso3, name_ar, psd_keys)
     trade = step("trade", trade_findings, hs, iso3, name_ar) if hs else []
     out += trade
     if hs:
@@ -457,8 +475,23 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                     logger.exception("supplementary search error")
                     tracker.stage("planner", f"failed: {type(exc).__name__}")
 
-        # 1-ب-2. البيانات الرسمية المجانية: IMF وUN Comtrade وWITS وFAOSTAT (كلها مخزنة مؤقتاً)
-        await safe_send(bot, chat_id, f"🏛 <b>{esc(title)}</b>\nجاري جمع البيانات الرسمية (IMF، Comtrade، WITS، FAOSTAT)...")
+            # بحث موجّه في مواقع الجهات المتخصصة بقطاع المشروع (OECD-FAO، EIA، USGS، ITU، UNCTAD...)
+            if config.TAVILY_API_KEY or config.EXA_API_KEY:
+                try:
+                    ctry = resolve_country(data["location"]) or {}
+                    items = sector_queries(classify_sectors(data["project_idea"], plan),
+                                           str(plan.get("product_en") or data["project_idea"])[:80],
+                                           COUNTRY_EN.get(ctry.get("iso3", ""), data["location"]))
+                    extra = await asyncio.to_thread(MarketResearchAgent().sector_search, items,
+                                                    market.get("findings") or [], tracker)
+                    market["findings"] = (market.get("findings") or []) + extra
+                    tracker.stage("sector_search", f"ok: +{len(extra)} مصدر")
+                except Exception as exc:
+                    logger.exception("sector search error")
+                    tracker.stage("sector_search", f"failed: {type(exc).__name__}")
+
+        # 1-ب-2. البيانات الرسمية المجانية: IMF وComtrade وWITS وFAOSTAT والبنك الدولي وPink Sheet وUSDA (مخزنة مؤقتاً)
+        await safe_send(bot, chat_id, f"🏛 <b>{esc(title)}</b>\nجاري جمع البيانات الرسمية حسب قطاع المشروع (البنك الدولي، IMF، Comtrade، FAOSTAT، USDA)...")
         official = await asyncio.to_thread(official_findings, data["project_idea"], data["location"], plan, tracker)
         market["findings"] = (market.get("findings") or []) + official
 
@@ -469,6 +502,12 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
             market["findings"] = (market.get("findings") or []) + cf
             tracker.stage("client_files", f"ok: {len(cdocs)} ملف، {len(cf)} مقتطف")
             data_notes.append("اعتُمدت ملفات العميل مصدراً للمعلومات: " + "، ".join(d["name"] for d in cdocs) + ".")
+
+        # تنبيه قِدم البيانات: ما عمره أكثر من سنتين يوسم ⚠ في الإحالات ويُذكر في الملاحظات
+        n_old = mark_stale(market.get("findings") or [])
+        if n_old:
+            data_notes.append(stale_note(market["findings"]))
+            tracker.stage("data_age", f"ok: {n_old} مصدر قديم")
 
         # 1-د. رأس المال بنداً بنداً: تسعير المعدات والإنشاء والإيجار والرسوم من بحث ويب مخصص لكل بند
         capex_bd = None
@@ -563,6 +602,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                         team.run, data["project_idea"], data["location"], data.get("capital", ""), findings,
                         fin.metrics, fin.scenarios, fin.tornado, fin.undocumented, fin.total_assumptions, wacc,
                         tracker, plan or None, None, reverse=fin.reverse, assumptions=fin.assumptions,
+                        failure=fin.failure,
                     )
                     tracker.stage("report", f"ok: {draft.recommendation['code']}, {len(draft.qa_notes)} ملاحظة تدقيق")
                 except Exception as exc:
@@ -577,7 +617,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 pdf_bytes = await asyncio.to_thread(
                     build_project_pdf, data["project_idea"], data["location"], data.get("capital", ""),
                     draft, fin.metrics, fin.scenarios, fin.tornado, fin.assumptions, findings, market_html,
-                    data_notes, reco, verification, fin.reverse,
+                    data_notes, reco, verification, fin.reverse, fin.failure,
                 )
                 pbuf = BytesIO(pdf_bytes)
                 pbuf.name = "Castlix_Project_Data.pdf"

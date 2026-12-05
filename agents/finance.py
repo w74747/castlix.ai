@@ -26,7 +26,8 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
-from agents.finance_core import HORIZON, Params, grid_price_volume, reverse_sensitivity, run_model, tornado
+from agents.finance_core import (HORIZON, Params, failure_conditions, grid_price_volume, reverse_sensitivity, run_model,
+                                 tornado)
 
 logger = logging.getLogger("CastlixFinanceAgent")
 
@@ -243,14 +244,10 @@ def _sheet_assumptions(wb: Workbook, items: List[Assumption], project: str) -> N
     ws["A2"].font = F_NOTE
 
     _put(ws, "B3", "السيناريو النشط (Active Case):", F_BOLD)
-    _put(ws, "C3", "Base", F_IN, fill=FILL_GOLD, bold=True, align="center")
-    dv = DataValidation(type="list", formula1='"Base,Downside,Upside"', allow_blank=False)
-    dv.error, dv.errorTitle = "اختر Base أو Downside أو Upside", "قيمة غير صالحة"
-    ws.add_data_validation(dv)
-    dv.add("C3")
+    _put(ws, "C3", "=INPUTS!$C$4", F_LINK, fill=FILL_GOLD, bold=True, align="center")
     _put(ws, "B4", "مؤشر السيناريو (Case ID):", F_BOLD)
     _put(ws, "C4", '=IF(C3="Base",1,IF(C3="Downside",2,IF(C3="Upside",3,1)))', F_TXT, align="center")
-    ws["D3"].value = "← اختر السيناريو من القائمة؛ يتحدث النموذج بالكامل."
+    ws["D3"].value = "← يُختار السيناريو من ورقة INPUTS؛ يتحدث النموذج بالكامل."
     ws["D3"].font = F_NOTE
     ws["A5"].value = ("دليل الألوان: أزرق = مدخل يُعدَّل · أسود = صيغة · أخضر = ربط بين أوراق · "
                       "أصفر = مدخل رئيسي. الثقة Low = لم تُوثَّق بعد.")
@@ -264,8 +261,10 @@ def _sheet_assumptions(wb: Workbook, items: List[Assumption], project: str) -> N
         _put(ws, f"A{r}", a.id, F_TXT)
         _put(ws, f"B{r}", a.label, F_TXT)
         _put(ws, f"C{r}", a.unit, F_TXT, align="center")
-        for col, val in (("D", a.base), ("E", a.down), ("F", a.up)):
-            _put(ws, f"{col}{r}", val, F_IN, fmt, fill=FILL_KEY if (a.key_input and col == "D") else None)
+        # الأساس يُقرأ من ورقة INPUTS؛ المتشائم والمتفائل يتحركان معه بالفارق نفسه (نقاط للنسب، ونسبة لغيرها)
+        _put(ws, f"D{r}", f"=INPUTS!D{r}", F_LINK, fmt)
+        for col, val in (("E", a.down), ("F", a.up)):
+            _put(ws, f"{col}{r}", _linked(r, a, val), F_TXT, fmt)
         _put(ws, f"G{r}", f"=CHOOSE($C$4,D{r},E{r},F{r})", F_BOLD, fmt, fill=FILL_GREY)
         _put(ws, f"H{r}", a.source, F_NOTE)
         _put(ws, f"I{r}", a.confidence, F_IN, align="center")
@@ -276,6 +275,86 @@ def _sheet_assumptions(wb: Workbook, items: List[Assumption], project: str) -> N
     ws.conditional_formatting.add(f"I{FIRST_ROW}:I{LAST_ROW}",
                                   CellIsRule(operator="equal", formula=['"Low"'], fill=FILL_WARN))
     for col, w in zip("ABCDEFGHIJ", (10, 52, 14, 14, 14, 14, 14, 58, 10, 12)):
+        ws.column_dimensions[col].width = w
+    ws.freeze_panes = "D8"
+
+
+def _linked(r: int, a: Assumption, val: float) -> Any:
+    """صيغة المتشائم/المتفائل بدلالة الأساس: تعطي القيمة الأصلية نفسها ما لم يعدّل العميل الأساس."""
+    if val == a.base:
+        return f"=D{r}"
+    if a.fmt in ("pct", "int") or not a.base:
+        diff = val - a.base
+        return f"=D{r}{'+' if diff >= 0 else '-'}{abs(diff)!r}"
+    return f"=D{r}*{val / a.base!r}"
+
+
+def _sheet_inputs(wb: Workbook, items: List[Assumption], project: str,
+                  failure: Optional[List[Dict[str, Any]]] = None) -> None:
+    """ورقة INPUTS: كل الافتراضات في مكان واحد ليعدّلها العميل بنفسه، مع النتائج الحية وشروط الفشل."""
+    ws = wb.create_sheet("INPUTS", 0)
+    ws.sheet_view.rightToLeft = True
+    ws["A1"].value = "CASTLIX | المدخلات — عدّل الخانات الزرقاء فقط"
+    ws["A1"].font = F_TITLE
+    ws["A2"].value = f"المشروع: {project}"
+    ws["A2"].font = F_NOTE
+    ws["A3"].value = ("كل افتراضات النموذج هنا. غيّر قيمة «الأساس» وتتحدث بقية الأوراق تلقائياً، ويتحرك المتشائم والمتفائل "
+                      "معها بالفارق نفسه. ورقة Sensitivity وشروط الفشل أدناه محسوبة وقت إصدار الملف ولا تتحدث.")
+    ws["A3"].font = F_NOTE
+    _put(ws, "B4", "السيناريو النشط:", F_BOLD)
+    _put(ws, "C4", "Base", F_IN, fill=FILL_GOLD, bold=True, align="center")
+    dv = DataValidation(type="list", formula1='"Base,Downside,Upside"', allow_blank=False)
+    dv.error, dv.errorTitle = "اختر Base أو Downside أو Upside", "قيمة غير صالحة"
+    ws.add_data_validation(dv)
+    dv.add("C4")
+    ws["D4"].value = "← اختر Base أو Downside أو Upside"
+    ws["D4"].font = F_NOTE
+
+    _hdr(ws, 7, ["ID", "الافتراض", "الوحدة", "الأساس (عدّل هنا)", "الثقة", "المصدر"])
+    for a in items:
+        r = ROW[a.key]
+        _put(ws, f"A{r}", a.id, F_TXT)
+        _put(ws, f"B{r}", a.label, F_TXT)
+        _put(ws, f"C{r}", a.unit, F_TXT, align="center")
+        _put(ws, f"D{r}", a.base, F_IN, _fmt_for(a.fmt), fill=FILL_KEY if a.key_input else None)
+        _put(ws, f"E{r}", f"=Assumptions!I{r}", F_LINK, align="center")
+        _put(ws, f"F{r}", a.source, F_NOTE)
+    ws.conditional_formatting.add(f"E{FIRST_ROW}:E{LAST_ROW}",
+                                  CellIsRule(operator="equal", formula=['"Low"'], fill=FILL_WARN))
+
+    # النتائج الحية بجوار المدخلات
+    _hdr(ws, 7, ["النتيجة (تتحدث فوراً)", "القيمة"], start_col=8)
+    live = [("صافي القيمة الحالية (شاملاً القيمة النهائية)", "=Summary!B6", NF_USD),
+            ("صافي القيمة الحالية (5 سنوات فقط)", "=Summary!B5", NF_USD),
+            ("معدل العائد الداخلي للمشروع", "=Summary!B8", NF_PCT),
+            ("فترة الاسترداد (سنة)", "=Summary!B10", "0.0"),
+            ("أدنى تغطية لخدمة الدين", "=Summary!B11", NF_X),
+            ("استغلال التعادل التشغيلي", "=Summary!B15", NF_PCT),
+            ("فحوصات السلامة", "=Summary!B18", None),
+            ("الإشارة الأولية", "=Summary!B19", None)]
+    for i, (label, f, fmt) in enumerate(live, start=FIRST_ROW):
+        _put(ws, f"H{i}", label, F_TXT)
+        _put(ws, f"I{i}", f, F_LINK, fmt, align="center")
+    ws.conditional_formatting.add(f"I{FIRST_ROW}:I{FIRST_ROW + 1}",
+                                  CellIsRule(operator="lessThan", formula=["0"], fill=FILL_WARN))
+
+    if failure:
+        r0 = LAST_ROW + 3
+        ws[f"A{r0}"].value = "شروط فشل المشروع (متى تنقلب المؤشرات إلى سلبية) — محسوبة بفرضيات الأساس وقت الإصدار"
+        ws[f"A{r0}"].font = F_BOLD
+        sev = {"high": "مرتفع", "medium": "متوسط", "low": "منخفض"}
+        _hdr(ws, r0 + 1, ["#", "الشرط", "", "", "القرب"])
+        ws.merge_cells(f"B{r0 + 1}:D{r0 + 1}")
+        for i, c in enumerate(failure, 1):
+            rr = r0 + 1 + i
+            _put(ws, f"A{rr}", i, F_TXT, NF_INT, align="center")
+            ws.merge_cells(f"B{rr}:D{rr}")
+            _put(ws, f"B{rr}", c["text"], F_TXT)
+            ws[f"B{rr}"].alignment = Alignment(wrap_text=True, vertical="center", horizontal="right")
+            ws.row_dimensions[rr].height = 30
+            _put(ws, f"E{rr}", sev.get(c.get("severity"), ""), F_BOLD, align="center",
+                 fill=FILL_WARN if c.get("severity") == "high" else None)
+    for col, w in zip("ABCDEFGHI", (10, 46, 14, 18, 10, 52, 3, 40, 18)):
         ws.column_dimensions[col].width = w
     ws.freeze_panes = "D8"
 
@@ -461,7 +540,7 @@ def _sheet_summary(wb: Workbook, project: str, location: str, capital_note: str)
         (15, "الاستغلال اللازم لتعادل EBITDA (أسعار السنة 1)",
          f'=IF({A("price")}>{A("var_cost")},{A("fixed_opex")}/(({A("price")}-{A("var_cost")})*{A("capacity")}),"n/a")', NF_PCT, "نقطة تعادل تشغيلية"),
         (16, "معدل الخصم المستخدم", f"={A('wacc')}", NF_PCT, ""),
-        (17, "السيناريو النشط", "=Assumptions!C3", None, "غيّره من ورقة Assumptions"),
+        (17, "السيناريو النشط", "=Assumptions!C3", None, "غيّره من ورقة INPUTS"),
         (18, "حالة فحوصات السلامة", f"={wb._castlix_overall}", None, "راجع ورقة Checks"),  # type: ignore[attr-defined]
         (19, "الإشارة الأولية",
          '=IF(B20>0,"غير قابلة للحكم — توثيق ناقص",IF(NOT(ISNUMBER(B8)),"تحتاج مراجعة",'
@@ -661,6 +740,7 @@ class FinanceResult:
     reverse: List[Dict[str, Any]] = field(default_factory=list)       # الحساسية العكسية لأهم 3 افتراضات
     assumptions: List[Dict[str, Any]] = field(default_factory=list)  # سجل الفرضيات للتقرير
     capex_breakdown: Optional[Dict[str, Any]] = None                  # تفصيل رأس المال بنداً بنداً (agents/capex_agent)
+    failure: List[Dict[str, Any]] = field(default_factory=list)       # شروط فشل المشروع (finance_core.failure_conditions)
 
 
 class FinancialModelingAgent:
@@ -704,18 +784,25 @@ class FinancialModelingAgent:
         _sheet_checks(wb)
         _sheet_summary(wb, project_idea, location, capex_note if not drives else "مجموع بنود ورقة CapEx")
         sens = _sheet_sensitivity(wb, items)
+        units = {a.key: a.unit for a in items}
+        sens["failure"] = failure_conditions(params_for(items, "base"), sens["scenarios"], units)
         wb._castlix_sens = sens  # type: ignore[attr-defined]
-        wb.move_sheet("Sensitivity", offset=-(len(wb.sheetnames) - 3))  # الترتيب: Summary, Assumptions, Sensitivity, Model, Checks
+        _sheet_inputs(wb, items, project_idea, sens["failure"])
+        order = ["INPUTS", "Summary", "Assumptions", "Sensitivity", "Model", "Checks"]
         if bd:
             tot = _sheet_capex(wb, bd, drives, capex_usd)
-            wb.move_sheet("CapEx", offset=-(len(wb.sheetnames) - 4))  # بعد Sensitivity
+            order.insert(4, "CapEx")  # بعد Sensitivity
             if drives and tot:
-                ws = wb["Assumptions"]
                 r = ROW["capex"]
-                for col, src in (("D", "I"), ("E", "K"), ("F", "J")):
+                wi = wb["INPUTS"]
+                wi[f"D{r}"].value = f"=CapEx!$I${tot}"
+                wi[f"D{r}"].font = F_LINK
+                wi[f"F{r}"].value = "مرتبط بإجمالي ورقة CapEx: عدّل البنود هناك. " + (wi[f"F{r}"].value or "")
+                ws = wb["Assumptions"]
+                for col, src in (("E", "K"), ("F", "J")):
                     ws[f"{col}{r}"].value = f"=CapEx!${src}${tot}"
                     ws[f"{col}{r}"].font = F_LINK
-                ws[f"D{r}"].fill = FILL_KEY
+        wb._sheets.sort(key=lambda sh: order.index(sh.title) if sh.title in order else len(order))
         wb.active = 0
         return wb, items, warnings, capex_note
 
@@ -764,6 +851,7 @@ class FinancialModelingAgent:
             capex_breakdown=bd,
             tornado=sens.get("tornado", []),
             reverse=sens.get("reverse", []),
+            failure=sens.get("failure", []),
             assumptions=[
                 {"id": a.id, "key": a.key, "label": a.label, "unit": a.unit, "base": a.base, "down": a.down,
                  "up": a.up, "fmt": a.fmt, "source": a.source, "confidence": a.confidence}

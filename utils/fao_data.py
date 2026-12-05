@@ -255,7 +255,7 @@ def crop_findings(iso3: Optional[str], name_ar: str, items: List[int]) -> List[D
             last = max(pp, key=lambda r: str(r.get("Year")))
             parts.append(f"سعر المنتج (المزرعة) {_num(last):,.0f} دولار/طن ({last.get('Year')})")
         out.append({
-            "url": PAGE.format(domain="QCL"), "official": True, "topic": "faostat",
+            "url": PAGE.format(domain="QCL"), "official": True, "topic": "faostat", "year": int(ys[-1]),
             "title": f"FAOSTAT — {item_name} في {name_ar or iso3}",
             "content": f"بيانات منظمة الأغذية والزراعة (FAOSTAT) عن {item_name} في {name_ar or iso3}: " + "؛ ".join(parts) + ".",
         })

@@ -92,11 +92,12 @@ def test_rent_added_to_fixed_opex_when_missing():
 def test_workbook_capex_sheet_drives_model():
     bd = _bd()
     wb, items, warns, _ = FinancialModelingAgent().build_workbook("معصرة سمسم", "انجامينا", "تقدير آلي", {}, bd)
-    assert wb.sheetnames.index("CapEx") == 3
+    assert wb.sheetnames == ["INPUTS", "Summary", "Assumptions", "Sensitivity", "CapEx", "Model", "Checks"]
     capex = next(a for a in items if a.key == "capex")
     assert capex.base == pytest.approx(bd.totals()["base"])
     assert capex.down == pytest.approx(bd.totals()["high"]) and capex.up == pytest.approx(bd.totals()["low"])
-    assert wb["Assumptions"][f"D{ROW['capex']}"].value.startswith("=CapEx!")
+    assert wb["INPUTS"][f"D{ROW['capex']}"].value.startswith("=CapEx!")
+    assert wb["Assumptions"][f"D{ROW['capex']}"].value == f"=INPUTS!D{ROW['capex']}"
     assert any("بنداً بنداً" in w for w in warns)
 
 

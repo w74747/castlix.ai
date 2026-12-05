@@ -144,7 +144,8 @@ def exports_of(iso3: str, hs: str, name_ar: str) -> Optional[Dict[str, Any]]:
                    + (f"، بوزن {kg / 1000:,.0f} طن، أي {_per_ton(v, kg):,.0f} دولار للطن" if kg else "")
                    + f". أهم الوجهات: {dest}.")
         return {"url": PAGE.format(flow="X", hs=hs, partner=0, reporter=code, year=year),
-                "title": f"UN Comtrade — صادرات {name_ar} HS {hs} ({year})", "content": content, "official": True}
+                "title": f"UN Comtrade — صادرات {name_ar} HS {hs} ({year})", "content": content, "official": True,
+                "year": year}
 
     # بيانات المرآة: واردات كل الدول من دولة المشروع
     rows, year = _latest({"partnerCode": code, "cmdCode": hs, "flowCode": "M"})
@@ -162,7 +163,7 @@ def exports_of(iso3: str, hs: str, name_ar: str) -> Optional[Dict[str, Any]]:
                + f". أهم المشترين: {dest}.")
     return {"url": PAGE.format(flow="M", hs=hs, partner=code, reporter="all", year=year),
             "title": f"UN Comtrade — واردات العالم من {name_ar} HS {hs} ({year}، بيانات مرآة)",
-            "content": content, "official": True}
+            "content": content, "official": True, "year": year}
 
 
 def top_importers(hs: str, n: int = 8) -> Optional[Dict[str, Any]]:
@@ -185,7 +186,7 @@ def top_importers(hs: str, n: int = 8) -> Optional[Dict[str, Any]]:
                + (f"، بمتوسط {avg:,.0f} دولار للطن" if avg else "")
                + ". أكبر المستوردين: " + "؛ ".join(parts) + ".")
     return {"url": PAGE.format(flow="M", hs=hs, partner=0, reporter="all", year=year),
-            "title": f"UN Comtrade — أكبر مستوردي HS {hs} ({year})", "content": content, "official": True,
+            "title": f"UN Comtrade — أكبر مستوردي HS {hs} ({year})", "content": content, "official": True, "year": year,
             # لرسوم WITS الجمركية: (رمز Comtrade، الاسم) لأكبر 5 مستوردين
             "importers": [(int(_val(r, "reporterCode")), r.get("reporterDesc") or str(r.get("reporterCode")))
                           for r in top[:5]]}
