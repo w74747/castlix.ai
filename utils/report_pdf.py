@@ -45,6 +45,7 @@ MUTED = HexColor("#7A8494")
 GREEN, GREEN_PALE = HexColor("#2E7D5B"), HexColor("#EAF6EF")
 AMBER, AMBER_PALE = HexColor("#A86A12"), HexColor("#FDF5E6")
 ROSE, ROSE_PALE = HexColor("#B4474B"), HexColor("#FCEEEE")
+CONCL = HexColor("#8A6A2F")      # وسم «استنتاج:» (ذهبي أغمق ليُقرأ داخل المتن)
 
 VERDICT_COLORS = {"GO": (GREEN, GREEN_PALE), "CONDITIONAL": (AMBER, AMBER_PALE), "NO_GO": (ROSE, ROSE_PALE)}
 CONF_AR = {"High": "مرتفعة", "Medium": "متوسطة", "Low": "منخفضة"}
@@ -130,9 +131,21 @@ def _tokens(text: str, font: str, bold_font: str, size: float, color, bold_color
         segs.append((m.group(1), True))
         pos = m.end()
     segs.append((text[pos:], False))
-    for seg, b in segs:
-        for w in seg.replace("**", "").split():
+    words: List[Tuple[str, bool]] = [(w, b) for seg, b in segs for w in seg.replace("**", "").split()]
+    i = 0
+    while i < len(words):
+        w, b = words[i]
+        core = w.strip("«»\"'()[]:،,.؛")
+        if core == "استنتاج" and (w.endswith(":") or (i + 1 < len(words) and words[i + 1][0].startswith(":"))):
+            # وسم الاستنتاج: ذهبي عريض يميّزه عن الحقائق الموثقة بإحالات
+            out.append(_Tok(w, bold_font, size, CONCL))
+        elif core in ("تعذّر", "تعذر") and i + 1 < len(words) and words[i + 1][0].startswith("التحقق"):
+            out.append(_Tok(w, bold_font, size, ROSE))
+            out.append(_Tok(words[i + 1][0], bold_font, size, ROSE))
+            i += 1
+        else:
             out.append(_Tok(w, bold_font if b else font, size, (bold_color or color) if b else color))
+        i += 1
     return out
 
 
@@ -763,6 +776,60 @@ def _cited_refs(draft, assumptions: List[Dict[str, Any]], market_summary: str) -
     return refs
 
 
+def _fmt_base(r: Dict[str, Any], v: Optional[float], unit: str = "") -> str:
+    if v is None:
+        return "—"
+    if r["kind"] == "pts":
+        return f"{v:.1%}"
+    txt = f"{v:,.2f}" if abs(v) < 1000 else f"{v:,.0f}"
+    return f"{txt} {unit}".strip()
+
+
+def _fmt_change(r: Dict[str, Any], key: str, unit: str = "") -> Any:
+    c = r.get(key)
+    if c is None:
+        return "لا يبلغه"
+    # الاتجاه بالكلمات لا بعلامة +/- (العلامة تنقلب داخل السطر العربي)
+    mag = ("ارتفاع " if c > 0 else "انخفاض ") + (f"{abs(c) * 100:.1f} نقطة" if r["kind"] == "pts" else f"{abs(c):.0%}")
+    return [RTLText(mag, size=9, font=FONT_BOLD, color=ROSE if abs(c) < (0.02 if r["kind"] == "pts" else 0.10) else HEAD,
+                    space_after=0),
+            RTLText(f"إلى {_fmt_base(r, r.get(key + '_value'), unit)}", size=8, color=MUTED, space_after=0)]
+
+
+_REV_UNIT_KEY = {"price": "price", "volume": "capacity", "var_cost": "var_cost"}
+
+
+def _reverse_block(reverse: List[Dict[str, Any]], assumptions: List[Dict[str, Any]], W: float) -> List[Flowable]:
+    """جدول الحساسية العكسية وجمله التفسيرية."""
+    from agents.finance_core import describe_reverse
+    units = {a.get("key"): a.get("unit", "") for a in assumptions}
+    out: List[Flowable] = [
+        CondPageBreak(170),
+        RTLText("الحساسية العكسية: كم يجب أن يتغير الافتراض حتى تتغير النتيجة؟", size=12.5, font=FONT_BOLD,
+                color=HEAD, space_after=1),
+        RTLText("لأهم 3 افتراضات أثراً: التغير اللازم في الافتراض وحده (مع ثبات البقية) حتى ينخفض صافي القيمة الحالية "
+                "أو معدل العائد الداخلي 30%، وحتى يصل صافي القيمة الحالية إلى الصفر. كلما صغر التغير اللازم كانت النتيجة "
+                "أكثر هشاشة أمام هذا الافتراض.", size=9, color=MUTED, space_after=6),
+    ]
+    negative = any(r.get("npv_negative") for r in reverse)
+    head = ["الافتراض", "القيمة الحالية"] + (["التغير اللازم لبلوغ التعادل"] if negative else
+                                            ["انخفاض NPV 30%", "انخفاض IRR 30%", "NPV = صفر"])
+    rows: List[List[Any]] = [head]
+    for r in reverse:
+        u = "" if r["key"] in ("fixed", "capex") else units.get(_REV_UNIT_KEY.get(r["key"], ""), "")
+        base = _fmt_base(r, r["base_value"], u) + (" (السنة 1)" if r["key"] == "volume" else "")
+        cells = [_fmt_change(r, "npv_zero", u)] if negative else \
+            [_fmt_change(r, k, u) for k in ("npv_drop", "irr_drop", "npv_zero")]
+        rows.append([r["label"], base] + cells)
+    out.append(rtl_table(rows, [1.8, 1.4] + ([2.4] if negative else [1.3, 1.3, 1.3]), W, size=8.5, first_bold=True))
+    out.append(Spacer(1, 6))
+    for r in reverse:
+        which = ("npv_zero",) if r.get("npv_negative") else ("npv_drop", "npv_zero")
+        out.append(RTLText("؛ و".join(describe_reverse(r, w) for w in which) + ".", size=9.5, bullet="•", space_after=3))
+    out.append(Spacer(1, 10))
+    return out
+
+
 CHAPTER_DESC = {
     "exec": "أهم البيانات والمؤشرات في صفحة واحدة.",
     "overview": "تعريف المشروع ونموذج العمل والنطاق.",
@@ -772,6 +839,7 @@ CHAPTER_DESC = {
     "hr": "الهيكل التنظيمي والكوادر وتكاليفها.",
     "financial": "السيناريوهات والحساسية ومؤشرات الربحية.",
     "risks": "أهم المخاطر واحتمالها وأثرها وخطط التخفيف.",
+    "missing": "البيانات غير المتاحة التي قد تغيّر النتيجة لو عُرفت.",
     "reco": "قراءة المؤشرات والبيانات المطلوب استكمالها.",
     "appx": "سجل الفرضيات ومصادرها وتقرير التدقيق. مصادر كل صفحة في تذييلها.",
 }
@@ -791,10 +859,16 @@ def build_project_pdf(
     notes: Optional[List[str]] = None,
     recommendation: Optional[Dict[str, str]] = None,
     verification: Optional[Dict[str, Any]] = None,   # تقرير وكيل التدقيق (agents/verifier.py)
+    reverse: Optional[List[Dict[str, Any]]] = None,  # الحساسية العكسية (agents/finance_core.reverse_sensitivity)
 ) -> bytes:
     _register_fonts()
     metrics, scenarios = metrics or {}, scenarios or {}
     tornado, assumptions, findings, notes = tornado or [], assumptions or [], findings or [], notes or []
+    reverse = reverse or []
+    from agents.study_team import fallback_missing
+    missing = list(getattr(draft, "missing_info", None) or []) if draft else []
+    if not missing:
+        missing = fallback_missing(assumptions, reverse)
     _SRC.clear()
     _SRC.update({i: f for i, f in enumerate(findings, 1)})
     _PAGE_REFS.clear()
@@ -820,6 +894,8 @@ def build_project_pdf(
     chapters.append(("financial", SECTIONS["financial"]["title"]))
     if draft is not None:
         chapters.append(("risks", "المخاطر وخطط التخفيف"))
+    if missing:
+        chapters.append(("missing", "المعلومات الناقصة"))
     chapters += [("reco", "قراءة المؤشرات والخطوات التالية"), ("appx", "الملاحق")]
 
     def build(pages: Dict[str, int]) -> bytes:
@@ -855,12 +931,17 @@ def build_project_pdf(
                 RTLText(str(pages.get(k, "")), size=10, color=MUTED, space_after=0, align="left"),
             ])
         toc = rtl_table(toc_rows, [0.6, 8, 0.8], W, header=False, zebra=False)
+        if len(chapters) > 10:  # فصل إضافي: نضغط المسافات كي يبقى «قبل أن تقرأ» في صفحة المحتويات
+            toc.setStyle(TableStyle([("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 2)]))
         story.append(toc)
-        story.append(Spacer(1, 16))
+        story.append(Spacer(1, 10))
         story.append(callout("قبل أن تقرأ", [
             RTLText("هذا الملف تجميع أولي آلي للبيانات من البحث المكتبي والمصادر الرسمية المتاحة، وليس دراسة جدوى. "
                     "كل رقم في البيانات المالية مصنّف بدرجة ثقة: **مرتفعة** إن جاء من مصدر رسمي، و**متوسطة** إن جاء من مصدر بحث، "
                     "و**منخفضة** إن كان تقديراً بلا مصدر. البيانات منخفضة الثقة تحتاج تحققاً ميدانياً قبل استخدامها.",
+                    size=9.5, space_after=4, bold_color=HEAD),
+            RTLText("الحقيقة تتبعها إحالة رقمية لمصدرها، وما يبدأ بـ استنتاج: تفسير للحقائق لا معلومة من مصدر، "
+                    "و تعذّر التحقق تعني أن المعلومة غير متاحة، فلم يوضع مكانها رقم تقديري.",
                     size=9.5, space_after=0, bold_color=HEAD)], W))
 
         # ---- 01 الملخص التنفيذي ----
@@ -931,6 +1012,8 @@ def build_project_pdf(
                 TornadoChart(tornado, metrics.get("npv_tv") or 0.0),
             ]))
             story.append(Spacer(1, 12))
+        if reverse:
+            story += _reverse_block(reverse, assumptions, W)
         annual = metrics.get("annual") or []
         if annual:
             u = metrics.get("units") or {}
@@ -972,6 +1055,22 @@ def build_project_pdf(
                     for r in draft.risks], [3, 1, 0.9, 0.9, 3.2], W, size=8.5))
             else:
                 story.append(RTLText("تعذّر إعداد مصفوفة المخاطر آلياً؛ تتطلب إعداداً يدوياً.", color=MUTED))
+
+        # ---- المعلومات الناقصة ----
+        if "missing" in num:
+            chapter("missing", "المعلومات الناقصة",
+                    "بيانات لم تتوفر في المصادر المتاحة، ولو عُرفت قد تغيّر النتيجة. مرتبة من الأكثر أثراً.")
+            imp_col = {"مرتفع": ROSE, "متوسط": AMBER, "منخفض": MUTED}
+            rows = [["المعلومة الناقصة", "الأثر المحتمل", "لماذا قد تغيّر النتيجة", "كيف تُستكمل"]]
+            for it in missing:
+                imp = str(it.get("impact") or "متوسط")
+                rows.append([RTLText(clean(it.get("item", "")), size=8.5, font=FONT_MED, color=HEAD, space_after=0),
+                             RTLText(imp, size=8.5, font=FONT_BOLD, color=imp_col.get(imp, INK), space_after=0),
+                             clean(it.get("why", "")), clean(it.get("how", ""))])
+            story.append(rtl_table(rows, [2.2, 0.9, 3.2, 2.2], W, size=8.5))
+            story.append(Spacer(1, 8))
+            story.append(RTLText("أرسل أي معلومة من هذه في المحادثة أو ارفع ملفاً بها لتُعتمد في الإصدار التالي من الملف.",
+                                 size=9.5, color=MUTED))
 
         # ---- قراءة المؤشرات ----
         chapter("reco", "قراءة المؤشرات والخطوات التالية")

@@ -501,7 +501,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                     draft = await asyncio.to_thread(
                         team.run, data["project_idea"], data["location"], data.get("capital", ""), findings,
                         fin.metrics, fin.scenarios, fin.tornado, fin.undocumented, fin.total_assumptions, wacc,
-                        tracker, plan or None, None,
+                        tracker, plan or None, None, reverse=fin.reverse, assumptions=fin.assumptions,
                     )
                     tracker.stage("report", f"ok: {draft.recommendation['code']}, {len(draft.qa_notes)} ملاحظة تدقيق")
                 except Exception as exc:
@@ -516,7 +516,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 pdf_bytes = await asyncio.to_thread(
                     build_project_pdf, data["project_idea"], data["location"], data.get("capital", ""),
                     draft, fin.metrics, fin.scenarios, fin.tornado, fin.assumptions, findings, market_html,
-                    data_notes, reco, verification,
+                    data_notes, reco, verification, fin.reverse,
                 )
                 pbuf = BytesIO(pdf_bytes)
                 pbuf.name = "Castlix_Project_Data.pdf"
