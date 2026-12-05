@@ -371,7 +371,7 @@ def official_findings(project: str, location: str, plan: Dict[str, Any], tracker
         if items:
             out += step("faostat", crop_findings, iso3, name_ar, items)
     else:
-        tracker.stage("faostat", "skipped: FAOSTAT_USERNAME/PASSWORD")
+        tracker.stage("faostat", "skipped: FAOSTAT_BULK=0")
     return out
 
 

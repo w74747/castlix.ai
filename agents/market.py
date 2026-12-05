@@ -18,6 +18,7 @@ from utils.text_fix import fix_mojibake
 
 logger = logging.getLogger("CastlixMarketAgent")
 EXA_URL = "https://api.exa.ai/search"
+SERPAPI_URL = "https://serpapi.com/search.json"
 
 try:
     from tavily import TavilyClient
@@ -71,6 +72,62 @@ class MarketResearchAgent:
              "en": f"license requirements regulations to open {project_idea} in {location}"},
         ]
         return queries
+
+    def local_competitors(self, project_idea: str, location: str, tracker=None) -> List[Dict[str, Any]]:
+        """المنافسون المحليون من خرائط Google عبر SerpApi: الاسم والتقييم وعدد المراجعات والعنوان.
+
+        طلب واحد لكل مشروع (الباقة المجانية 250 شهرياً)، والنتيجة مخزنة 7 أيام.
+        """
+        key = config.SERPAPI_API_KEY
+        if not key or os.getenv("CASTLIX_OFFLINE") == "1":
+            return []
+        idea = " ".join((project_idea or "").split()[:6])
+        q = f"{idea} {location}".strip()
+        params = {"engine": "google_maps", "type": "search", "q": q, "hl": "ar"}
+
+        def fetch() -> List[Dict[str, Any]]:
+            if tracker and hasattr(tracker, "add_serpapi"):
+                tracker.add_serpapi(1)
+            try:
+                r = requests.get(SERPAPI_URL, params={**params, "api_key": key}, timeout=40)
+                r.raise_for_status()
+                data = r.json()
+            except (requests.RequestException, ValueError) as exc:
+                logger.error("خطأ أثناء استعلام SerpApi عن «%s»: %s", q[:40], exc)
+                return []
+            if data.get("error"):
+                logger.warning("SerpApi: %s", data["error"])
+                return []
+            return [{k: x.get(k) for k in ("title", "rating", "reviews", "type", "address", "price", "website")}
+                    for x in (data.get("local_results") or [])[:12] if x.get("title")]
+
+        places = data_cache.cached("serpapi_maps", params, 7 * data_cache.DAY, fetch) or []
+        if not places:
+            return []
+        lines = []
+        for x in places:
+            bits = [str(x["title"])]
+            if x.get("type"):
+                bits.append(str(x["type"]))
+            if x.get("rating"):
+                bits.append(f"تقييم {x['rating']}" + (f" من {int(x['reviews']):,} مراجعة" if x.get("reviews") else ""))
+            if x.get("price"):
+                bits.append(f"فئة السعر {x['price']}")
+            if x.get("address"):
+                bits.append(str(x["address"]))
+            lines.append(" — ".join(bits))
+        rated = [x for x in places if x.get("reviews")]
+        summary = f"عدد النتائج المعروضة {len(places)} منشأة"
+        if rated:
+            top = max(rated, key=lambda x: x["reviews"])
+            summary += f"، وأكثرها مراجعات «{top['title']}» ({int(top['reviews']):,} مراجعة)"
+        return [{
+            "url": "https://www.google.com/maps/search/" + requests.utils.quote(q),
+            "title": f"خرائط Google — منشآت قائمة: {q}",
+            "content": (f"قائمة منشآت قائمة على خرائط Google لعبارة «{q}» ({summary}). "
+                        "هذه نتائج بحث وليست حصراً للسوق: " + "؛ ".join(lines))[:2500],
+            "engine": "serpapi", "topic": "competitors_local", "official": False,
+        }]
 
     @property
     def can_search(self) -> bool:
@@ -218,6 +275,15 @@ class MarketResearchAgent:
             ("official_ar", f"إحصاءات {project_idea} {location}"),
         ):
             _collect(topic, self._execute_search(q, tracker=tracker, include_domains=official))
+
+        # 1-ج. المنافسون المحليون من خرائط Google (SerpApi) إن ضُبط مفتاحه
+        try:
+            for r in self.local_competitors(project_idea, location, tracker):
+                if r["url"] not in seen_urls:
+                    seen_urls.add(r["url"])
+                    findings.append(r)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("تعذر جلب المنافسين المحليين: %s", exc)
 
         official_set = set(official)
         for f in findings:

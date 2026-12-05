@@ -97,10 +97,96 @@ def test_faostat_login_and_crop_finding(online, monkeypatch):
     assert "133,100" in c and "10.0%" in c and "980 دولار/طن" in c and "250,000 هكتار" in c
 
 
-def test_faostat_skipped_without_account(monkeypatch):
+def test_faostat_disabled_only_when_bulk_off(monkeypatch):
     for k in ("FAOSTAT_USERNAME", "FAOSTAT_PASSWORD", "FAOSTAT_TOKEN"):
         monkeypatch.delenv(k, raising=False)
+    assert fao_data.enabled()                       # الملفات المجمعة مفتوحة بلا حساب
+    monkeypatch.setenv("FAOSTAT_BULK", "0")
+    assert not fao_data.enabled()
     assert fao_data.crop_findings("TCD", "تشاد", [289]) == []
+
+
+def _fao_zip(name, header, rows):
+    import zipfile
+    buf = io.BytesIO()
+    lines = [header] + [",".join(f'"{v}"' for v in r) for r in rows]
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(name, "\r\n".join(lines) + "\r\n")
+    return buf.getvalue()
+
+
+def test_faostat_bulk_without_account(online, monkeypatch):
+    """بلا حساب: يُنزَّل الملف المجمع مرة واحدة وتُقرأ منه صفوف الدولة (تشاد M49 148) فقط."""
+    for k in ("FAOSTAT_USERNAME", "FAOSTAT_PASSWORD", "FAOSTAT_TOKEN", "FAOSTAT_BULK"):
+        monkeypatch.delenv(k, raising=False)
+    y = __import__("datetime").date.today().year
+    qh = "Area Code,Area Code (M49),Area,Item Code,Item Code (CPC),Item,Element Code,Element,Year Code,Year,Unit,Value,Flag,Note"
+    qcl = _fao_zip("Production_Crops_Livestock_E_All_Data_(Normalized).csv", qh, [
+        ["39", "'148", "Chad", "289", "'01444", "Sesame seed", "5510", "Production", y - 4, y - 4, "t", "100000.000000", "A", ""],
+        ["39", "'148", "Chad", "289", "'01444", "Sesame seed", "5510", "Production", y - 1, y - 1, "t", "133100.000000", "A", ""],
+        ["39", "'148", "Chad", "289", "'01444", "Sesame seed", "5312", "Area harvested", y - 1, y - 1, "ha", "250000.000000", "A", ""],
+        ["39", "'148", "Chad", "289", "'01444", "Sesame seed", "5510", "Production", 1990, 1990, "t", "5.000000", "A", ""],
+        ["39", "'148", "Chad", "242", "'0142", "Groundnuts", "5510", "Production", y - 1, y - 1, "t", "9.000000", "A", ""],
+        ["206", "'729", "Sudan", "289", "'01444", "Sesame seed", "5510", "Production", y - 1, y - 1, "t", "777.000000", "A", ""],
+    ])
+    ph = "Area Code,Area Code (M49),Area,Item Code,Item Code (CPC),Item,Element Code,Element,Year Code,Year,Months Code,Months,Unit,Value,Flag"
+    pp = _fao_zip("Prices_E_All_Data_(Normalized).csv", ph, [
+        ["39", "'148", "Chad", "289", "'01444", "Sesame seed", "5532", "Producer Price (USD/tonne)", y - 2, y - 2, "7021", "Annual value", "USD", "980.000000", "A"],
+        ["39", "'148", "Chad", "289", "'01444", "Sesame seed", "5532", "Producer Price (USD/tonne)", y - 2, y - 2, "7001", "January", "USD", "1.000000", "A"],
+    ])
+    downloads = []
+
+    class Stream(Resp):
+        def __init__(self, body):
+            super().__init__()
+            self.body = body
+
+        def iter_content(self, n):
+            yield self.body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def get(url, stream=False, timeout=0, **kw):
+        downloads.append(url)
+        return Stream(qcl if "Production" in url else pp)
+
+    monkeypatch.setattr(fao_data.requests, "get", get)
+    f = fao_data.crop_findings("TCD", "تشاد", [289, 242])
+    c = f[0]["content"]
+    assert "133,100" in c and "10.0%" in c and "980 دولار/طن" in c and "250,000 هكتار" in c and "777" not in c
+    assert len(f) == 2 and "Groundnuts" in f[1]["title"]
+    assert len(downloads) == 2                        # ملف لكل مجال، لا لكل محصول
+    fao_data.crop_findings("TCD", "تشاد", [289])
+    assert len(downloads) == 2                        # من التخزين المؤقت
+
+
+def test_serpapi_local_competitors(online, monkeypatch):
+    from agents import market
+    monkeypatch.setattr(market.config, "SERPAPI_API_KEY", "k")
+    seen = []
+
+    def get(url, params=None, timeout=0):
+        seen.append(params)
+        return Resp({"local_results": [
+            {"title": "مطحنة الأمل", "rating": 4.5, "reviews": 320, "type": "مصنع زيوت", "address": "انجامينا"},
+            {"title": "زيوت الساحل", "rating": 4.1, "reviews": 12},
+        ]})
+
+    monkeypatch.setattr(market.requests, "get", get)
+    agent = market.MarketResearchAgent.__new__(market.MarketResearchAgent)
+    tracker = SimpleNamespace(n=0, add_serpapi=lambda c=1: setattr(tracker, "n", tracker.n + c))
+    f = agent.local_competitors("مصنع زيت السمسم", "تشاد", tracker)
+    assert seen[0]["engine"] == "google_maps" and seen[0]["api_key"] == "k"
+    c = f[0]["content"]
+    assert "مطحنة الأمل" in c and "320 مراجعة" in c and "ليست حصراً للسوق" in c and f[0]["official"] is False
+    agent.local_competitors("مصنع زيت السمسم", "تشاد", tracker)
+    assert len(seen) == 1 and tracker.n == 1          # مخزن مؤقتاً
+    monkeypatch.setattr(market.config, "SERPAPI_API_KEY", None)
+    assert agent.local_competitors("x", "y") == []
 
 
 def test_sector_discount_rate_from_damodaran():
