@@ -211,7 +211,33 @@ def build_slides(
 # ---------------------------------------------------------------------------
 # PPTX
 # ---------------------------------------------------------------------------
-PPT_FONT = "Arial"   # متوفر بدعم العربية على Windows وmacOS وGoogle Slides
+PPT_FONT = "Tajawal"   # نفس خط ملف PDF، ويُضمَّن داخل ملف PPTX فيظهر حتى على جهاز لا يحويه
+FONT_FILES = (("regular", "Tajawal-Regular.ttf"), ("bold", "Tajawal-Bold.ttf"))
+
+
+def _embed_fonts(prs) -> None:
+    """يضمّن Tajawal (عادي وعريض) في العرض بصيغة EOT كما يفعل PowerPoint عند «تضمين الخطوط»."""
+    from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+    from pptx.opc.package import Part
+    from pptx.opc.packuri import PackURI
+    from pptx.oxml.ns import qn
+    from utils.eot import ttf_to_eot
+    from utils.report_pdf import FONT_DIR
+
+    pres = prs.part._element
+    lst = pres.makeelement(qn("p:embeddedFontLst"), {})
+    ef = lst.makeelement(qn("p:embeddedFont"), {})
+    ef.append(ef.makeelement(qn("p:font"), {"typeface": PPT_FONT, "pitchFamily": "2", "charset": "0"}))
+    for i, (style, fname) in enumerate(FONT_FILES, 1):
+        blob = ttf_to_eot((FONT_DIR / fname).read_bytes())
+        part = Part(PackURI(f"/ppt/fonts/font{i}.fntdata"), "application/x-fontdata", prs.part.package, blob)
+        ef.append(ef.makeelement(qn(f"p:{style}"), {qn("r:id"): prs.part.relate_to(part, RT.FONT)}))
+    lst.append(ef)
+    # الترتيب في المخطط: بعد sldSz/notesSz وقبل defaultTextStyle
+    anchor = pres.find(qn("p:notesSz"))
+    anchor.addnext(lst)
+    pres.set("embedTrueTypeFonts", "1")
+    pres.set("saveSubsetFonts", "0")
 
 
 def _pptx(meta: Dict[str, str], slides: List[Dict[str, Any]]) -> bytes:
@@ -245,7 +271,7 @@ def _pptx(meta: Dict[str, str], slides: List[Dict[str, Any]]) -> bytes:
             clr = pPr.makeelement(qn("a:buClr"), {})
             clr.append(clr.makeelement(qn("a:srgbClr"), {"val": HEX["gold"]}))
             pPr.append(clr)
-            pPr.append(pPr.makeelement(qn("a:buFont"), {"typeface": PPT_FONT}))
+            pPr.append(pPr.makeelement(qn("a:buFont"), {"typeface": "Arial"}))   # نقطة أوضح من نقطة Tajawal
             pPr.append(pPr.makeelement(qn("a:buChar"), {"char": "•"}))
         for chunk, b in _bold_split(text) or [("", False)]:
             r = p.add_run()
@@ -331,6 +357,8 @@ def _pptx(meta: Dict[str, str], slides: List[Dict[str, Any]]) -> bytes:
         ch.font.size = Pt(size)
         ch.font.name = PPT_FONT
         ch.font.color.rgb = rgb("ink")
+        for d in ch._chartSpace.iter(qn("a:defRPr")):
+            d.append(d.makeelement(qn("a:cs"), {"typeface": PPT_FONT}))
 
     for n, sd in enumerate(slides, 1):
         sl = prs.slides.add_slide(blank)
@@ -432,6 +460,7 @@ def _pptx(meta: Dict[str, str], slides: List[Dict[str, Any]]) -> bytes:
 
     prs.core_properties.title = f"عرض بيانات مشروع — {meta['short']}"
     prs.core_properties.author = "Castlix"
+    _embed_fonts(prs)
     out = io.BytesIO()
     prs.save(out)
     return out.getvalue()
