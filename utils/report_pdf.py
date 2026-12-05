@@ -845,6 +845,11 @@ CHAPTER_DESC = {
 }
 
 
+def _qty(v: float) -> str:
+    """كمية بلا صيغة علمية: 10000 ← 10,000، و2.5 ← 2.5."""
+    return f"{v:,.0f}" if float(v).is_integer() or abs(v) >= 100 else f"{v:,.2f}".rstrip("0").rstrip(".")
+
+
 def _capex_block(bd: Optional[Dict[str, Any]], W: float) -> List[Flowable]:
     """جدول تفصيل رأس المال بنداً بنداً (من agents/capex_agent)، مع إحالة كل سعر إلى مصدره."""
     if not bd or not bd.get("items"):
@@ -861,7 +866,7 @@ def _capex_block(bd: Optional[Dict[str, Any]], W: float) -> List[Flowable]:
     rows = [["البند", "الكمية", "سعر الوحدة", "الإجمالي", "النطاق", "الثقة", "المصدر"]]
     for it in bd["items"]:
         kind = it.get("kind", "item")
-        qty = f"{it['qty']:.0%}" if kind != "item" else f"{it['qty']:,.4g} {clean(it.get('unit', ''))}"
+        qty = f"{it['qty']:.0%}" if kind != "item" else f"{_qty(it['qty'])} {clean(it.get('unit', ''))}"
         price = "—" if kind != "item" else _money(it.get("unit_price"))
         ref = f"[{it['ref']}]" if it.get("ref") else ("تقدير" if kind == "item" else "معياري")
         name = clean(it["name"]) + (f" ({clean(it['spec'])})" if it.get("spec") else "")
