@@ -57,9 +57,10 @@ def read_image(raw: bytes, media_type: str, gateway=None, tracker=None) -> str:
         gateway = LLMGateway()
     if not gateway.available("claude"):
         raise DocParseError("قراءة الصور تتطلب تفعيل Claude. أرسل الملف بصيغة PDF أو Word بدلاً منها.")
-    from utils.llm_gateway import DEFAULT_MODELS
+    from utils.llm_gateway import _track_claude, claude_model_for
+    model = claude_model_for("light")   # نسخ نص الصورة مهمة منظمة: Sonnet يكفيها بنصف سعر Opus
     res = gateway.claude_client.messages.create(
-        model=DEFAULT_MODELS["claude"],
+        model=model,
         max_tokens=4000,
         messages=[{"role": "user", "content": [
             {"type": "image", "source": {"type": "base64", "media_type": media_type,
@@ -67,8 +68,7 @@ def read_image(raw: bytes, media_type: str, gateway=None, tracker=None) -> str:
             {"type": "text", "text": IMAGE_PROMPT},
         ]}],
     )
-    if tracker and getattr(res, "usage", None):
-        tracker.add_llm(res.usage.input_tokens or 0, res.usage.output_tokens or 0)
+    _track_claude(tracker, res, model)
     return "".join(b.text for b in res.content if getattr(b, "type", "") == "text")
 
 

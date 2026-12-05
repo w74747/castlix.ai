@@ -65,7 +65,8 @@ class ChatOrchestrator:
             raw = self.gateway.generate_with_failover(
                 prompt=prompt,
                 system_prompt=SYSTEM_PROMPT,
-                tracker=tracker
+                tracker=tracker,
+                tier="fast",   # فهم الرسالة وتحويلها لحقول: Haiku يكفي، والعميل يؤكد قبل البدء
             )
 
             # استخراج كائن JSON حتى لو وضع النموذج نصاً قبله أو بعده

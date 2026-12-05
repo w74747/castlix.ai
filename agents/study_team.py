@@ -44,6 +44,9 @@ COMMON_RULES = """قواعد إلزامية:
 - هذا ملف جمع وترتيب بيانات مبدئية، لا دراسة جدوى: لا تستخدم عبارات «دراسة جدوى» أو «مجدٍ» أو «نوصي بالاستثمار»، ولا تقدّم توصية استثمارية. اعرض البيانات وما تشير إليه وما يحتاج تحققاً.
 - التنسيق: فقرات قصيرة، و"### " للعناوين الفرعية، و"- " للنقاط. بلا جداول Markdown وبلا رموز تعبيرية."""
 
+# نظام موحد لكل كتّاب الأقسام (الدور المحدد يأتي في الطلب) حتى تتطابق بداية الطلبات ويُعاد استخدام الذاكرة المؤقتة
+WRITER_SYSTEM = f"أنت خبير في فريق جمع بيانات المشاريع، ويحدد الطلب تخصصك والقسم المطلوب.\n{COMMON_RULES}"
+
 SECTIONS: Dict[str, Dict[str, str]] = {
     "market": {
         "title": "بيانات السوق والمنافسة",
@@ -280,13 +283,15 @@ class StudyTeam:
         self.max_workers = max_workers
 
     # ------------------------------------------------------------------
-    def _ask_json(self, system: str, prompt: str, tracker) -> Dict[str, Any]:
-        return ask_json(self.gateway, prompt=prompt, system_prompt=system, tracker=tracker)
+    def _ask_json(self, system: str, prompt: str, tracker, tier: str = "heavy") -> Dict[str, Any]:
+        return ask_json(self.gateway, prompt=prompt, system_prompt=system, tracker=tracker, tier=tier)
 
-    def _ask(self, system: str, prompt: str, tracker, max_tokens: Optional[int] = None) -> str:
+    def _ask(self, system: str, prompt: str, tracker, max_tokens: Optional[int] = None,
+             shared_context: Optional[str] = None) -> str:
         # بلا سقف صغير: التفكير الداخلي لـ Claude يُحتسب ضمن max_tokens (الافتراضي في البوابة 32000)
+        kw = {"shared_context": shared_context} if shared_context else {}
         return self.gateway.generate_with_failover(prompt=prompt, system_prompt=system,
-                                                   tracker=tracker, max_tokens=max_tokens)
+                                                   tracker=tracker, max_tokens=max_tokens, **kw)
 
     @staticmethod
     def snippets(findings: List[Dict[str, Any]], limit_chars: int = 900) -> str:
@@ -300,33 +305,40 @@ class StudyTeam:
     def plan(self, project: str, location: str, capital: str, tracker=None) -> Dict[str, Any]:
         try:
             return self._ask_json(PLANNER_PROMPT, f"المشروع: {project}\nالموقع: {location}\nرأس المال: {capital}",
-                                   tracker)
+                                   tracker, tier="light")
         except Exception as exc:  # noqa: BLE001
             logger.warning("تعذر التخطيط: %s", exc)
             return {"sector": "", "key_questions": {}, "search_queries": []}
+
+    @staticmethod
+    def _writer_context(ctx: Dict[str, Any]) -> str:
+        """السياق المشترك بين كل كتّاب الأقسام، بنص ثابت حرفياً حتى يُخزَّن مؤقتاً مرة ويُقرأ بقية المرات."""
+        return (
+            f"المشروع: {ctx['project']} | الموقع: {ctx['location']} | القطاع: {ctx['plan'].get('sector', '')}\n"
+            + (f"\n{ctx['sources_note']}\nإن غابت بيانات أحد هذه المصادر عن المقتطفات فاذكر المصدر الذي يُرجع إليه للتحقق.\n"
+               if ctx.get("sources_note") else "")
+            + f"\nمؤشرات النموذج المالي:\n{ctx['metrics_block']}\n\nمقتطفات البحث:\n{ctx['snippets']}"
+        )
 
     def _write_section(self, key: str, ctx: Dict[str, Any], tracker, feedback: str = "") -> str:
         sec = SECTIONS[key]
         questions = "\n".join(f"- {q}" for q in (ctx["plan"].get("key_questions", {}).get(key) or []))
         prompt = (
-            f"المشروع: {ctx['project']} | الموقع: {ctx['location']} | القطاع: {ctx['plan'].get('sector', '')}\n\n"
+            f"دورك: خبير {sec['title']}.\n"
             f"اكتب قسم «{sec['title']}» (400 إلى 700 كلمة). يغطي: {sec['brief']}\n"
-            + (f"\n{ctx['sources_note']}\nإن غابت بيانات أحد هذه المصادر عن المقتطفات فاذكر المصدر الذي يُرجع إليه للتحقق.\n"
-               if ctx.get("sources_note") else "")
             + (f"المواد الخام المرشحة من المخطط (تحتاج دليلاً من المقتطفات): {', '.join(map(str, ctx['plan'].get('raw_materials') or []))}\n"
                if key == "value_chain" and ctx["plan"].get("raw_materials") else "")
             + (f"أسئلة المخطط لهذا القسم:\n{questions}\n" if questions else "")
             + (f"\nملاحظات المدقق الواجب تصحيحها:\n{feedback}\n" if feedback else "")
-            + f"\nمؤشرات النموذج المالي:\n{ctx['metrics_block']}\n\nمقتطفات البحث:\n{ctx['snippets']}"
         )
-        text = self._ask(f"أنت خبير {sec['title']} في فريق جمع بيانات المشاريع.\n{COMMON_RULES}", prompt, tracker)
+        text = self._ask(WRITER_SYSTEM, prompt, tracker, shared_context=self._writer_context(ctx))
         return check_citations(text, ctx["n_sources"])["text"]
 
     def _risks(self, ctx: Dict[str, Any], tracker) -> List[Dict[str, Any]]:
         try:
             data = self._ask_json(RISK_PROMPT, f"المشروع: {ctx['project']} | {ctx['location']}\n\n"
                                                 f"مؤشرات النموذج:\n{ctx['metrics_block']}\n\nالمقتطفات:\n{ctx['snippets']}",
-                                   tracker)
+                                   tracker, tier="light")
             risks = [r for r in data.get("risks", []) if isinstance(r, dict) and r.get("risk")]
             for r in risks:
                 r["refs"] = [x for x in (r.get("refs") or []) if isinstance(x, int) and 1 <= x <= ctx["n_sources"]]
@@ -348,7 +360,7 @@ class StudyTeam:
                                    f"مؤشرات النموذج والحساسية العكسية:\n{ctx['metrics_block']}\n\n"
                                    f"الفرضيات منخفضة ومتوسطة الثقة:\n{weak_txt}\n\n"
                                    f"مواضع «تعذّر التحقق» في الأقسام:\n{unv}\n\n"
-                                   f"أسئلة المخطط الجوهرية:\n{questions}", tracker)
+                                   f"أسئلة المخطط الجوهرية:\n{questions}", tracker, tier="light")
             items = [i for i in data.get("items", []) if isinstance(i, dict) and i.get("item")]
             if items:
                 return items[:8]
@@ -403,6 +415,9 @@ class StudyTeam:
 
         say("✍️ فريق الوكلاء المتخصصين يكتب أقسام الدراسة...")
         sections: Dict[str, str] = {}
+        prewarm = getattr(self.gateway, "prewarm", None)
+        if prewarm:   # يكتب السياق المشترك مرة قبل الكتّاب المتوازين فيقرؤونه بـ 5% من السعر
+            prewarm(WRITER_SYSTEM, self._writer_context(ctx), tracker=tracker)
         with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
             futures = {k: pool.submit(self._write_section, k, ctx, tracker) for k in active}
             risk_future = pool.submit(self._risks, ctx, tracker)
