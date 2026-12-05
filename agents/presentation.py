@@ -13,6 +13,7 @@ from typing import Any, Dict, Optional
 import requests
 
 import config
+from utils import balance
 
 logger = logging.getLogger("CastlixPresentationAgent")
 BASE = "https://public-api.gamma.app/v1.0"
@@ -110,6 +111,7 @@ class PresentationAgent:
         if resp.status_code not in (200, 201):
             hint = " (تحقق من المفتاح وأن خطتك تتيح API)" if resp.status_code in (401, 403) else ""
             logger.error("Gamma رفض الطلب %s%s: %s", resp.status_code, hint, resp.text[:300])
+            balance.check_error("gamma", resp.text[:300], resp.status_code)
             return None
 
         gen_id = resp.json().get("generationId")
