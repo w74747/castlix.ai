@@ -25,6 +25,7 @@ class CostTracker:
     tavily_calls: int = 0
     tavily_credits: float = 0.0
     perplexity_calls: int = 0
+    exa_calls: int = 0
     llama_pages: int = 0
     gamma_credits: float = 0.0
     llm_in: int = 0
@@ -37,6 +38,9 @@ class CostTracker:
         """تسجيل استدعاءات وكريدتس Tavily مع دعم كافة المعاملات المحتملة."""
         self.tavily_calls += int(calls)
         self.tavily_credits += float(credits)
+
+    def add_exa(self, calls: int = 1) -> None:
+        self.exa_calls += int(calls)
 
     def add_perplexity(self, calls: int = 1) -> None:
         self.perplexity_calls += calls
@@ -63,6 +67,7 @@ class CostTracker:
         p = config.PRICES
         return {
             "tavily": self.tavily_credits * p.get("tavily_usd_per_credit", 0.008),
+            "exa": self.exa_calls * p.get("exa_usd_per_call", 0.007),
             "perplexity": self.perplexity_calls * p.get("perplexity_usd_per_call", 0.005),
             "llamaparse": self.llama_pages * p.get("llama_usd_per_page", 0.003),
             "gamma": self.gamma_credits * p.get("gamma_usd_per_credit", 0.0),
@@ -89,6 +94,7 @@ class CostTracker:
             f"• المدة: {time.time() - self.started:.0f} ثانية",
             "",
             f"• Tavily: {self.tavily_calls} طلب / {self.tavily_credits:g} كريدت",
+            f"• Exa: {self.exa_calls} طلب",
             f"• Perplexity: {self.perplexity_calls} طلب",
             f"• LlamaParse: {self.llama_pages} صفحة",
             f"• Gamma: {self.gamma_credits:g} كريدت{gamma_note}",

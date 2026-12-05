@@ -8,12 +8,16 @@ import os
 from typing import Any, Dict, List, Optional
 
 import config
-from utils.country_data import GLOBAL_DOMAINS, OFFICIAL_DOMAINS, resolve_country
+import requests
+
+from utils import data_cache
+from utils.country_data import GLOBAL_DOMAINS, official_domains, resolve_country
 from utils.llm_gateway import LLMGateway
 from utils.telegram_text import esc
 from utils.text_fix import fix_mojibake
 
 logger = logging.getLogger("CastlixMarketAgent")
+EXA_URL = "https://api.exa.ai/search"
 
 try:
     from tavily import TavilyClient
@@ -42,6 +46,7 @@ class MarketResearchAgent:
             if (TavilyClient and config.TAVILY_API_KEY)
             else None
         )
+        self.exa_key = config.EXA_API_KEY
 
     def _build_queries(self, project_idea: str, location: str) -> List[Dict[str, str]]:
         """بناء استعلامات بحث محددة ثنائية اللغة لتغطية محاور السوق."""
@@ -67,10 +72,55 @@ class MarketResearchAgent:
         ]
         return queries
 
+    @property
+    def can_search(self) -> bool:
+        return bool(self.tavily or self.exa_key)
+
+    def _exa_search(self, query: str, include_domains: Optional[List[str]] = None, tracker=None) -> List[Dict[str, str]]:
+        """بحث Exa (بحث دلالي بنتائج أحدث ونص الصفحة)، يُضاف لنتائج Tavily عند ضبط EXA_API_KEY."""
+        if not self.exa_key:
+            return []
+        body: Dict[str, Any] = {"query": query, "numResults": 5, "type": "auto",
+                                "contents": {"text": {"maxCharacters": 1500}}}
+        if include_domains:
+            body["includeDomains"] = include_domains
+
+        def fetch() -> List[Dict[str, str]]:
+            if tracker and hasattr(tracker, "add_exa"):
+                tracker.add_exa(1)
+            try:
+                r = requests.post(EXA_URL, json=body, timeout=30,
+                                  headers={"x-api-key": self.exa_key, "Content-Type": "application/json"})
+                r.raise_for_status()
+                out = []
+                for x in r.json().get("results") or []:
+                    url, text = (x.get("url") or "").strip(), (x.get("text") or "").strip()
+                    if url and text:
+                        out.append({"url": url, "title": fix_mojibake((x.get("title") or url).strip()),
+                                    "content": text[:1500], "engine": "exa"})
+                return out
+            except (requests.RequestException, ValueError) as exc:
+                logger.error("خطأ أثناء استعلام Exa عن «%s»: %s", query[:40], exc)
+                return []
+
+        return data_cache.cached("exa", body, 3 * data_cache.DAY, fetch) or []
+
     def _execute_search(self, query: str, tracker=None, include_domains: Optional[List[str]] = None) -> Dict[str, Any]:
+        """بحث Tavily ثم Exa (إن ضُبط) مع دمج النتائج بلا تكرار روابط. النتائج مخزنة مؤقتاً 3 أيام."""
+        tav = self._tavily_search(query, tracker, include_domains)["results"]
+        seen = {r["url"] for r in tav}
+        extra = [r for r in self._exa_search(query, include_domains, tracker) if r["url"] not in seen]
+        return {"results": tav + extra}
+
+    def _tavily_search(self, query: str, tracker=None, include_domains: Optional[List[str]] = None) -> Dict[str, Any]:
         """تنفيذ بحث عبر Tavily مع معالجة الأخطاء وتسجيل التكلفة."""
         if not self.tavily:
             return {"results": []}
+        include_domains = include_domains or (config.MARKET_INCLUDE_DOMAINS or None)
+        key = [query, config.MARKET_SEARCH_DEPTH, include_domains]
+        hit = data_cache.get("tavily", key)
+        if hit is not None:
+            return hit
 
         try:
             depth = config.MARKET_SEARCH_DEPTH
@@ -99,6 +149,8 @@ class MarketResearchAgent:
                     continue  # نتيجة ضعيفة الصلة بالاستعلام (مثل تقارير سلع أخرى)
                 if content and url:
                     results.append({"url": url, "title": fix_mojibake((r.get("title") or url).strip()), "content": content[:1500]})
+            if results:
+                data_cache.put("tavily", key, {"results": results}, 3 * data_cache.DAY)
             return {"results": results}
 
         except Exception as exc:
@@ -132,8 +184,8 @@ class MarketResearchAgent:
         """
         logger.info(f"بدء استعلامات مسح السوق لـ: {project_idea} في {location}")
 
-        if not self.tavily:
-            logger.warning("Tavily API غير مهيأ؛ تخطي البحث الحي.")
+        if not self.can_search:
+            logger.warning("لا يوجد محرك بحث مهيأ (Tavily أو Exa)؛ تخطي البحث الحي.")
             return {
                 "report_html": "⚠️ <b>أبحاث السوق:</b> لم يتم ضبط مفتاح Tavily API، تم تخطي المسح المباشر.",
                 "structured_report": "لم يتم إجراء مسح سوق حي بسبب غياب مفتاح Tavily.",
@@ -160,7 +212,7 @@ class MarketResearchAgent:
 
         # 1-ب. جولة المصادر الرسمية: الجهات الحكومية للدولة والمنظمات الدولية
         country = resolve_country(location)
-        official = (OFFICIAL_DOMAINS.get(country["iso3"], []) if country else []) + GLOBAL_DOMAINS
+        official = official_domains(country["iso3"] if country else None)
         for topic, q in (
             ("official_market", f"{project_idea} {location} statistics production imports consumption"),
             ("official_ar", f"إحصاءات {project_idea} {location}"),

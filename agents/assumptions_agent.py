@@ -192,9 +192,10 @@ def build_overrides(
     tracker=None,
     extractor: Optional[AssumptionExtractor] = None,
     client_figures: str = "",
+    industry: Optional[str] = None,
 ) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
     """يجمع فرضيات الدولة الرسمية وفرضيات المشروع المستخرجة من البحث في overrides واحد."""
-    overrides, notes = macro_overrides(location)
+    overrides, notes = macro_overrides(location, project_idea, industry)
     if findings or client_figures:
         ext = extractor or AssumptionExtractor()
         project_ov, warns, _unit = ext.extract(project_idea, location, capex_usd, findings, tracker,

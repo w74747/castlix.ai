@@ -790,6 +790,7 @@ def build_project_pdf(
     market_summary: str = "",
     notes: Optional[List[str]] = None,
     recommendation: Optional[Dict[str, str]] = None,
+    verification: Optional[Dict[str, Any]] = None,   # تقرير وكيل التدقيق (agents/verifier.py)
 ) -> bytes:
     _register_fonts()
     metrics, scenarios = metrics or {}, scenarios or {}
@@ -1012,6 +1013,23 @@ def build_project_pdf(
         story.append(Spacer(1, 8))
         for n in (getattr(draft, "qa_notes", None) or ["لم يسجل المدقق ملاحظات جوهرية."]):
             story.append(RTLText(n, size=9.5, bullet="•", space_after=3))
+        if verification and verification.get("rows"):
+            from agents.verifier import STATUS_AR
+            story += [Spacer(1, 10), RTLText("مطابقة الأرقام بمصادرها", size=11, font=FONT_BOLD, color=HEAD, space_after=3),
+                      RTLText(verification.get("summary", ""), size=9, color=MUTED, space_after=5)]
+
+            def _fmt(v: Any) -> str:
+                try:
+                    v = float(v)
+                except (TypeError, ValueError):
+                    return str(v)
+                return _pct(v) if 0 < abs(v) < 1.5 and v != int(v) else f"{v:,.0f}"
+
+            rows = [["الفرضية", "القيمة", "نتيجة التدقيق", "الإحالة", "ملاحظة"]]
+            for r in verification["rows"]:
+                rows.append([r["label"], _fmt(r["value"]), STATUS_AR.get(r["status"], r["status"]),
+                             f"[{r['ref']}]" if r.get("ref") else "—", r.get("note") or "—"])
+            story.append(rtl_table(rows, [1.8, 1.0, 1.4, 0.8, 2.5], W, size=8))
 
         buf = io.BytesIO()
         _Doc(buf, meta).build(story)

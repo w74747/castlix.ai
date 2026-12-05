@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
+from utils.damodaran import INDUSTRIES
 from utils.llm_gateway import LLMGateway
 
 logger = logging.getLogger("CastlixStudyTeam")
@@ -70,8 +71,11 @@ PLANNER_PROMPT = """أنت قائد فريق جمع وترتيب بيانات ا
   "business_model": "جملة واحدة",
   "key_questions": {"market": ["..."], "technical": ["..."], "legal": ["..."], "hr": ["..."]},
   "hs_codes": ["حتى 3 رموز HS من 6 أرقام للمنتج الرئيسي ومادته الخام إن كان سلعة مادية، مثل 151550 لزيت السمسم و120740 لبذوره؛ قائمة فارغة للخدمات"],
-  "search_queries": ["حتى 6 استعلامات بحث دقيقة بالعربية أو الإنجليزية تسد فجوات البيانات"]
-}"""
+  "search_queries": ["حتى 6 استعلامات بحث دقيقة بالعربية أو الإنجليزية تسد فجوات البيانات"],
+  "industry": "اسم قطاع واحد حرفياً من قائمة قطاعات Damodaran أدناه، الأقرب لنشاط المشروع",
+  "fao_items": ["حتى رمزين رقميين لبنود FAOSTAT إن كان المشروع يعتمد على محصول زراعي (مثل 289 للسمسم، 242 للفول السوداني، 577 للتمور)؛ قائمة فارغة لغير ذلك"]
+}
+قطاعات Damodaran: """ + "، ".join(INDUSTRIES)
 
 RISK_PROMPT = """أنت محلل مخاطر. حدد أهم 6 إلى 8 مخاطر للمشروع من واقع المقتطفات ومؤشرات النموذج.
 أجب بـ JSON فقط: {"risks": [{"risk": "...", "category": "سوقية|تشغيلية|مالية|تنظيمية|أخرى",

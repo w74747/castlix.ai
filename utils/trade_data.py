@@ -18,6 +18,8 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
+from utils import data_cache
+
 logger = logging.getLogger("CastlixTradeData")
 
 API = "https://comtradeapi.un.org/public/v1/preview/C/A/HS"
@@ -38,14 +40,19 @@ _HS = re.compile(r"^\d{6}$")
 def _get(params: Dict[str, Any]) -> List[Dict[str, Any]]:
     if os.getenv("CASTLIX_OFFLINE") == "1":
         return []
-    try:
-        r = requests.get(API, params={**params, "includeDesc": "true"}, timeout=20)
-        r.raise_for_status()
-        data = r.json()
-        return (data.get("data") or []) if isinstance(data, dict) else []
-    except (requests.RequestException, ValueError) as exc:
-        logger.warning("Comtrade: تعذر الجلب %s: %s", params, exc)
-        return []
+
+    def fetch() -> List[Dict[str, Any]]:
+        try:
+            r = requests.get(API, params={**params, "includeDesc": "true"}, timeout=20)
+            r.raise_for_status()
+            data = r.json()
+            return (data.get("data") or []) if isinstance(data, dict) else []
+        except (requests.RequestException, ValueError) as exc:
+            logger.warning("Comtrade: تعذر الجلب %s: %s", params, exc)
+            return []
+
+    # بيانات التجارة السنوية لا تتغير يومياً: تُخزن 14 يوماً
+    return data_cache.cached("comtrade", params, 14 * data_cache.DAY, fetch) or []
 
 
 def _latest(params: Dict[str, Any], years: int = 3) -> tuple[List[Dict[str, Any]], Optional[int]]:
@@ -131,7 +138,10 @@ def top_importers(hs: str, n: int = 8) -> Optional[Dict[str, Any]]:
                + (f"، بمتوسط {avg:,.0f} دولار للطن" if avg else "")
                + ". أكبر المستوردين: " + "؛ ".join(parts) + ".")
     return {"url": PAGE.format(flow="M", hs=hs, partner=0, reporter="all", year=year),
-            "title": f"UN Comtrade — أكبر مستوردي HS {hs} ({year})", "content": content, "official": True}
+            "title": f"UN Comtrade — أكبر مستوردي HS {hs} ({year})", "content": content, "official": True,
+            # لرسوم WITS الجمركية: (رمز Comtrade، الاسم) لأكبر 5 مستوردين
+            "importers": [(int(_val(r, "reporterCode")), r.get("reporterDesc") or str(r.get("reporterCode")))
+                          for r in top[:5]]}
 
 
 def trade_findings(hs_codes: List[str], iso3: Optional[str], name_ar: str = "") -> List[Dict[str, Any]]:
