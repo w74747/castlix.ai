@@ -37,7 +37,7 @@ from agents.capex_agent import apply_rent_to_opex, estimate_capex
 from agents.chat_orchestrator import ChatOrchestrator
 from agents.finance import FinancialModelingAgent, parse_capital
 from agents.market import MarketResearchAgent
-from agents.presentation import PresentationAgent
+from agents.presentation import build_deck
 from agents.study_team import StudyTeam, recommend
 from database import CostLog, Project, InvoiceRecord, SessionLocal, init_db
 from redis_cache import cache
@@ -71,7 +71,7 @@ for _noisy in ("httpx", "httpcore", "telegram.request"):
 
 logger = logging.getLogger("CastlixEngine")
 
-# مهلة قفل الدراسة: يجب أن تتجاوز أطول مسار متوقع (بحث + فريق الوكلاء + Gamma حتى 300 ثانية)
+# مهلة قفل الدراسة: يجب أن تتجاوز أطول مسار متوقع (بحث + فريق الوكلاء + بناء الملفات)
 PIPELINE_LOCK_SECONDS = 1800
 
 (
@@ -628,33 +628,22 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 tracker.stage("pdf", f"failed: {type(exc).__name__}")
                 await safe_send(bot, chat_id, f"⚠️ <b>{esc(title)}</b>\nتعذّر إصدار ملف البيانات؛ البيانات المالية مرفقة أعلاه.")
 
-        # 4. عرض تقديمي للبيانات (Gamma)
-        if fin and config.GAMMA_API_KEY:
+            # 4. العرض التقديمي: يبنيه البوت من الأرقام نفسها بقالب Castlix (PPTX قابل للتعديل + PDF)
             try:
                 deck = await asyncio.to_thread(
-                    PresentationAgent().generate_pitch_deck,
-                    data["project_idea"],
-                    data["location"],
-                    data.get("capital", ""),
-                    market_html,
-                    fin.metrics,
-                    fin.undocumented,
-                    fin.total_assumptions,
-                    tracker
+                    build_deck, data["project_idea"], data["location"], data.get("capital", ""), draft,
+                    metrics=fin.metrics, scenarios=fin.scenarios, tornado=fin.tornado, findings=findings,
+                    recommendation=reco, failure=fin.failure, assumptions=fin.assumptions, reverse=fin.reverse,
+                    market_summary=market_html,
                 )
-                if deck and deck.get("url"):
-                    deck_url = deck.get("url")
-                    tracker.stage("presentation", "ok")
-                    extra = f"\n📥 تصدير: {esc(deck['export_url'])}" if deck.get("export_url") else ""
-                    await safe_send(bot, chat_id, f"🎯 العرض التقديمي: <b>{esc(title)}</b>\n{esc(deck_url)}{extra}")
-                else:
-                    tracker.stage("presentation", "failed")
-                    await safe_send(bot, chat_id, "⚠️ لم يكتمل بناء العرض التقديمي.")
+                for raw, name in ((deck.pptx, "Castlix_Presentation.pptx"), (deck.pdf, "Castlix_Presentation.pdf")):
+                    dbuf = BytesIO(raw)
+                    dbuf.name = name
+                    await bot.send_document(chat_id=chat_id, document=dbuf, caption=f"🎯 العرض التقديمي: {title}"[:1000])
+                tracker.stage("presentation", f"ok: {deck.slides} شريحة")
             except Exception as exc:
                 logger.exception("presentation error")
                 tracker.stage("presentation", f"failed: {type(exc).__name__}")
-        else:
-            tracker.stage("presentation", "skipped")
 
         # 5. توثيق وحفظ سجل المشروع في PostgreSQL
         if SessionLocal:

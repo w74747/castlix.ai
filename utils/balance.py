@@ -40,12 +40,11 @@ BILLING_URLS = {
     "tavily": "https://app.tavily.com/billing",
     "serpapi": "https://serpapi.com/manage-api-key",
     "exa": "https://dashboard.exa.ai/billing",
-    "gamma": "https://gamma.app/settings/billing",
     "llamaparse": "https://cloud.llamaindex.ai",
 }
 NAMES = {
     "claude": "Claude (Anthropic)", "deepseek": "DeepSeek", "xai": "Grok (xAI)", "together": "Together",
-    "tavily": "Tavily", "serpapi": "SerpApi", "exa": "Exa", "gamma": "Gamma",
+    "tavily": "Tavily", "serpapi": "SerpApi", "exa": "Exa",
     "llamaparse": "LlamaParse",
 }
 
@@ -198,7 +197,7 @@ FETCHERS: List[Tuple[str, Callable[[], Dict[str, Any]]]] = [
 ]
 
 _CONFIG_KEYS = {
-    "xai": "XAI_API_KEY", "together": "TOGETHER_API_KEY", "gamma": "GAMMA_API_KEY",
+    "xai": "XAI_API_KEY", "together": "TOGETHER_API_KEY",
     "exa": "EXA_API_KEY", "llamaparse": "LLAMA_CLOUD_API_KEY",
 }
 
