@@ -163,6 +163,12 @@ def metrics_block(metrics: Dict[str, Any], scenarios: Dict[str, Dict[str, Any]],
         f"- استغلال التعادل: {_fmt_pct(metrics.get('break_even_util'))}",
         f"- الفرضيات الموثقة بمصدر: {total - undocumented} من {total}",
     ]
+    mix = metrics.get("product_mix") or []
+    if mix:
+        lines.append("- مزيج المنتجات (السعر والتكلفة في النموذج مرجحان بالحصص):")
+        for m in mix:
+            ref = f" [{m['ref']}]" if m.get("ref") else " (تقدير)"
+            lines.append(f"  {m['product']}: حصة {m['share']:.0%}، سعر {m['price']:,.0f}، تكلفة {m['var_cost']:,.0f}{ref}")
     bd = metrics.get("capex_breakdown") or {}
     if bd.get("items"):
         lines.append(f"- تفصيل رأس المال من أسعار السوق (الحجم: {bd.get('scale', '')}):")

@@ -29,6 +29,7 @@ STATUS_AR = {
     "matched": "مطابق للمصدر", "derived": "مشتق من المصدر", "unsupported": "غير مدعوم بالمصدر",
     "official": "من مصدر رسمي مباشر", "client": "مقدّم من العميل", "estimate": "تقدير بلا مصدر",
     "unchecked": "لم يُتحقق منه", "breakdown": "مجموع بنود مسعّرة (كل بند مدقق)",
+    "mix": "مرجح من مزيج منتجات",
 }
 _OFFICIAL_HINTS = ("البنك الدولي", "worldbank", "صندوق النقد", "imf.org", "Damodaran", "pwc.com")
 _REF = re.compile(r"^\s*\[(\d{1,3})\]")
@@ -106,6 +107,8 @@ def _classify(key: str, ov: Dict[str, Any], findings: List[Dict[str, Any]]) -> T
         return "client", None
     if src.startswith("مجموع") and "بنداً مسعّراً" in src:
         return "breakdown", None
+    if src.startswith("مزيج منتجات"):
+        return "mix", None
     if any(h in src for h in _OFFICIAL_HINTS):
         return "official", None
     if "تقدير" in src or not src:
@@ -132,6 +135,21 @@ def verify_overrides(
         if status == "pending":
             pending.append(row)
 
+    # أسعار منتجات المزيج: كل سعر منسوب لمقتطف يُطابق كأي فرضية (لا يغيّر الفرضيات، يظهر في جدول التدقيق)
+    overrides = dict(overrides)
+    for i, m in enumerate((overrides.get("price") or {}).get("mix") or []):
+        if not m.get("ref"):
+            continue
+        key = f"mix:{i}"
+        overrides[key] = {"base": m["price"], "source": f"[{m['ref']}] {m.get('rationale', '')}",
+                          "unit": "USD", "_mix": True}
+        status, n = _classify(key, overrides[key], findings)
+        row = {"id": key, "label": f"سعر «{m['product']}» في المزيج", "value": m["price"], "ref": n,
+               "status": status, "note": ""}
+        report.rows.append(row)
+        if status == "pending":
+            pending.append(row)
+
     if pending:
         verdicts = _ask_llm(pending, overrides, findings, tracker, gateway)
         for row in pending:
@@ -142,8 +160,12 @@ def verify_overrides(
                 row["status"], row["note"] = "unchecked", "تعذر التحقق آلياً"
 
     notes: List[str] = []
-    out = {k: dict(v) if isinstance(v, dict) else v for k, v in overrides.items()}
+    out = {k: dict(v) if isinstance(v, dict) else v for k, v in overrides.items()
+           if not (isinstance(v, dict) and v.get("_mix"))}
     for row in report.rows:
+        if row["status"] == "unsupported" and row["id"].startswith("mix:"):
+            notes.append(f"التدقيق: {row['label']} لا يدعمه المقتطف [{row['ref']}]؛ راجعه قبل الاعتماد.")
+            continue
         if row["status"] == "unsupported":
             ov = out[row["id"]]
             ov["confidence"] = "Low"

@@ -866,6 +866,27 @@ def _payback_card(m: Dict[str, Any]) -> Tuple[str, str]:
     return "فترة الاسترداد", "لا يُسترد خلال 30 سنة"
 
 
+def _mix_block(mix: Optional[List[Dict[str, Any]]], units: Dict[str, str], W: float) -> List[Flowable]:
+    """جدول مزيج المنتجات: حصة كل منتج وسعره وتكلفته وهامشه، والمرجح الذي يدخل النموذج."""
+    if not mix:
+        return []
+    out: List[Flowable] = [
+        RTLText("مزيج المنتجات", size=12.5, font=FONT_BOLD, color=HEAD, space_after=1),
+        RTLText(f"سعر البيع والتكلفة المتغيرة في النموذج مرجحان بحصة كل منتج من كمية المبيعات "
+                f"(الأسعار {clean(units.get('price')) or 'بالدولار للوحدة'}). المنتجات ذات القيمة المضافة ترفع الهامش المرجح.",
+                size=9, color=MUTED, space_after=6)]
+    rows = [["المنتج", "الحصة", "السعر", "التكلفة المتغيرة", "الهامش", "المصدر"]]
+    for m in mix:
+        rows.append([clean(m["product"]), f"{m['share']:.0%}", _money(m["price"]), _money(m["var_cost"]),
+                     _money(m["price"] - m["var_cost"]), f"[{m['ref']}]" if m.get("ref") else "تقدير"])
+    p = sum(m["share"] * m["price"] for m in mix)
+    v = sum(m["share"] * m["var_cost"] for m in mix)
+    b = lambda t: RTLText(t, size=8.5, font=FONT_BOLD, color=HEAD, space_after=0)  # noqa: E731
+    rows.append([b("المرجح (في النموذج)"), b("100%"), b(_money(p)), b(_money(v)), b(_money(p - v)), ""])
+    out += [rtl_table(rows, [3.0, 0.8, 1.1, 1.3, 1.1, 0.9], W, size=8.5), Spacer(1, 12)]
+    return out
+
+
 def _capex_block(bd: Optional[Dict[str, Any]], W: float) -> List[Flowable]:
     """جدول تفصيل رأس المال بنداً بنداً (من agents/capex_agent)، مع إحالة كل سعر إلى مصدره."""
     if not bd or not bd.get("items"):
@@ -1060,6 +1081,7 @@ def build_project_pdf(
         # ---- المالية ----
         chapter("financial", SECTIONS["financial"]["title"], "ثلاثة سيناريوهات وتحليل حساسية على جدول البيانات المالية المرفق.")
         story += _capex_block(metrics.get("capex_breakdown"), W)
+        story += _mix_block(metrics.get("product_mix"), metrics.get("units") or {}, W)
         story.append(RTLText("مقارنة السيناريوهات", size=12.5, font=FONT_BOLD, color=HEAD, space_after=4))
         rows = [["المؤشر", "متشائم", "أساس", "متفائل"]]
         for lab, key, f in (("صافي القيمة الحالية (دولار)", "npv_tv", _money), ("معدل العائد الداخلي", "irr_tv", _pct),

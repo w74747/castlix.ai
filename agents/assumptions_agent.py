@@ -47,16 +47,26 @@ SYSTEM_PROMPT = """أنت محلل مالي أول تعدّ فرضيات جدو�
 6. اجعل الطاقة الإنتاجية متسقة مع حجم رأس المال المعطى.
 7. أرقام العميل (إن وُجدت) لها الأولوية على البحث: استخدمها كما هي بعد تحويل الوحدة إن لزم، واجعل source_ref = "client". والمقتطفات الموسومة «(ملف من العميل)» من ملفات صاحب المشروع: لها الأولوية نفسها، واجعل source_ref رقم ذلك المقتطف.
 8. رأس المال العامل: إذا كانت المادة الخام موسمية (محصول زراعي يُشترى وقت الحصاد ويُخزَّن)، فاجعل nwc_pct يغطي مخزون الخام لأشهر التخزين (تكلفة الخام لتلك الأشهر ÷ الإيراد السنوي) مضافاً إليه الذمم المدينة، واشرح الحساب في rationale.
-9. أجب بـ JSON فقط بهذا الشكل دون أي نص آخر:
+9. مشاريع التصدير: سعر البيع هو سعر التسليم الذي يقبضه المشروع، ويُشتق من أسعار الاستيراد في الأسواق المستهدفة
+   (مثل متوسط قيمة الطن في مقتطفات UN Comtrade، وهي أسعار CIF عند الوصول) مطروحاً منها الشحن والتأمين وهامش المستورد
+   أو الموزع، واذكر كل خصم بنسبته في rationale. لا تستخدم سعر الجملة المحلي في بلد المشروع سعراً للتصدير؛ استخدمه أساساً
+   لتكلفة المادة الخام (var_cost).
+10. مزيج المنتجات: إذا كان للمشروع أكثر من منتج (مثل لحم مبرد وذبائح مجمدة ولحم مجفف أو معلب، أو منتجات ذات قيمة مضافة
+   طلبها العميل أو تناسب المشروع)، فأضف product_mix من 2 إلى 5 منتجات: لكل منتج حصته من كمية المبيعات (share، مجموعها 1)
+   وسعره وتكلفته المتغيرة للطن أو للوحدة نفسها، مع source_ref و rationale (مثل: كيلو لحم مجفف يحتاج نحو 2.5 كيلو لحم طازج).
+   السعر والتكلفة المرجحان للنموذج يُحسبان آلياً من المزيج، فاجعل price و var_cost متسقين معه تقريباً.
+11. أجب بـ JSON فقط بهذا الشكل دون أي نص آخر:
 {
   "unit": "اسم الوحدة",
+  "product_mix": [{"product": "اسم المنتج", "share": 0.6, "price": 0, "var_cost": 0, "source_ref": null, "rationale": ""}],
   "assumptions": {
     "price":        {"base": 0, "down": 0, "up": 0, "source_ref": null, "rationale": ""},
     "var_cost":     {...}, "capacity": {...}, "util_y1": {...}, "util_step": {...},
     "fixed_opex":   {...}, "price_growth": {...}, "nwc_pct": {...}, "capex": {...}
   }
 }
-النسب المئوية تُكتب كسور عشرية (0.55 وليس 55). احذف أي مفتاح لا تستطيع تقديره بمنطق سليم."""
+النسب المئوية تُكتب كسور عشرية (0.55 وليس 55). احذف أي مفتاح لا تستطيع تقديره بمنطق سليم.
+اجعل product_mix قائمة فارغة إن كان للمشروع منتج واحد."""
 
 
 def _parse_json(raw: str) -> Dict[str, Any]:
@@ -132,6 +142,12 @@ def validate_assumptions(
             ov["unit"] = {"price": f"USD/{unit}", "var_cost": f"USD/{unit}", "capacity": f"{unit}/سنة"}[key]
         out[key] = ov
 
+    # مزيج المنتجات: السعر والتكلفة المرجحان يُحسبان هنا بقاعدة ثابتة ويحلان محل قيمتي النموذج اللغوي
+    mix, mix_warn = parse_product_mix(data.get("product_mix"), findings)
+    warnings += mix_warn
+    if mix:
+        _apply_mix(out, mix, unit)
+
     # فحوص الاتساق بين الفرضيات
     if "price" in out and "var_cost" in out and out["var_cost"]["base"] >= out["price"]["base"]:
         warnings.append("التكلفة المتغيرة ≥ سعر البيع في المخرجات؛ رُفض الاثنان وبقيت القيم الافتراضية.")
@@ -145,6 +161,59 @@ def validate_assumptions(
                     f"إيراد الطاقة القصوى يساوي {ratio:.1f} ضعف رأس المال، وهو غير معتاد؛ راجع الطاقة والسعر."
                 )
     return out, warnings, unit
+
+
+def parse_product_mix(raw: Any, findings: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """ينقّي مزيج المنتجات: 2 إلى 5 منتجات بسعر موجب وتكلفة أقل منه، وتُعاد الحصص لتجمع 1."""
+    if not isinstance(raw, list):
+        return [], []
+    items: List[Dict[str, Any]] = []
+    warns: List[str] = []
+    for it in raw[:5]:
+        if not isinstance(it, dict) or not str(it.get("product") or "").strip():
+            continue
+        share, price, vc = _num(it.get("share")), _num(it.get("price")), _num(it.get("var_cost"))
+        if not share or share <= 0 or not price or price <= 0 or vc is None or vc < 0:
+            continue
+        if vc >= price:
+            warns.append(f"مزيج المنتجات: «{it['product']}» تكلفته ≥ سعره، فاستُبعد.")
+            continue
+        ref = it.get("source_ref")
+        n = int(ref) if isinstance(ref, (int, float)) or (isinstance(ref, str) and ref.isdigit()) else None
+        if n is not None and not (1 <= n <= len(findings)):
+            n = None
+        items.append({"product": str(it["product"]).strip()[:60], "share": share, "price": price, "var_cost": vc,
+                      "ref": n, "official": bool(n and findings[n - 1].get("official")),
+                      "rationale": str(it.get("rationale") or "").strip()[:200]})
+    if len(items) < 2:
+        return [], warns
+    total = sum(i["share"] for i in items)
+    if abs(total - 1) > 0.02:
+        warns.append(f"مزيج المنتجات: مجموع الحصص {total:.0%}، فأُعيد توزيعها نسبياً لتجمع 100%.")
+    for i in items:
+        i["share"] = i["share"] / total
+    return items, warns
+
+
+def _apply_mix(out: Dict[str, Dict[str, Any]], mix: List[Dict[str, Any]], unit: str) -> None:
+    """يحل السعر والتكلفة المرجحان من المزيج محل قيمتي النموذج، مع الإبقاء على نسب السيناريوهات."""
+    price = sum(i["share"] * i["price"] for i in mix)
+    vc = sum(i["share"] * i["var_cost"] for i in mix)
+    sourced = sum(i["share"] for i in mix if i["ref"])
+    conf = "High" if all(i["official"] for i in mix) else ("Medium" if sourced >= 0.6 else "Low")
+    names = "، ".join(f"{i['product']} {i['share']:.0%}" for i in mix)
+    for key, val, direction in (("price", price, +1), ("var_cost", vc, -1)):
+        old = out.get(key) or {}
+        b = float(old.get("base") or 0)
+        # نسب السيناريوهات من النموذج إن وُجدت، وإلا ±10%
+        lo_r = (float(old["down"]) / b) if b and old.get("down") else (0.9 if direction > 0 else 1.1)
+        hi_r = (float(old["up"]) / b) if b and old.get("up") else (1.1 if direction > 0 else 0.9)
+        refs = "".join(f"[{i['ref']}]" for i in mix if i["ref"])
+        out[key] = {
+            "base": val, "down": val * lo_r, "up": val * hi_r, "confidence": conf,
+            "source": f"مزيج منتجات مرجح بحصص المبيعات ({names}) {refs} — التفصيل في جدول مزيج المنتجات",
+            "unit": f"USD/{unit}", "mix": mix,
+        }
 
 
 class AssumptionExtractor:
