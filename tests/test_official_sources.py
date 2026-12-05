@@ -271,3 +271,35 @@ def test_pdf_includes_verification_table():
 def test_normalize_hs_codes_from_llm():
     from utils.trade_data import normalize_hs
     assert normalize_hs([20130, "0201.30", "020230 لحم بقر مجمد", "0204", "abc", 1207]) == ["020130", "020230", "0204", "1207"]
+
+
+def test_comtrade_retries_after_429(monkeypatch):
+    from utils import trade_data as td
+    monkeypatch.delenv("CASTLIX_OFFLINE", raising=False)
+    monkeypatch.setattr(td, "MIN_INTERVAL", 0)
+    monkeypatch.setattr(td, "RETRY_WAITS", (0, 0))
+    monkeypatch.setattr(td.time, "sleep", lambda s: None)
+    calls = []
+
+    class R:
+        def __init__(self, code):
+            self.status_code, self.headers = code, {}
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": [{"primaryValue": 1}]}
+
+    def fake_get(url, params=None, timeout=None):
+        calls.append(1)
+        return R(429 if len(calls) < 3 else 200)
+
+    monkeypatch.setattr(td.requests, "get", fake_get)
+    assert td._get({"cmdCode": "020130", "period": 2024}) == [{"primaryValue": 1}]
+    assert len(calls) == 3
+
+
+def test_capex_qty_format():
+    from utils.report_pdf import _qty
+    assert _qty(10000.0) == "10,000" and _qty(2.5) == "2.5" and _qty(3) == "3"

@@ -14,6 +14,8 @@ import datetime as _dt
 import logging
 import os
 import re
+import threading
+import time
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -55,19 +57,46 @@ def normalize_hs(codes: Any) -> List[str]:
     return out
 
 
+# نقطة المعاينة العامة تحدّ الطلبات المتتالية (429 Too Many Requests): نباعد الطلبات ونعيد المحاولة بتأخير متزايد
+MIN_INTERVAL = float(os.getenv("COMTRADE_MIN_INTERVAL", "1.5"))
+RETRY_WAITS = (3.0, 8.0, 15.0)
+_lock = threading.Lock()
+_last_call = [0.0]
+
+
+def _throttle() -> None:
+    with _lock:
+        wait = _last_call[0] + MIN_INTERVAL - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        _last_call[0] = time.monotonic()
+
+
 def _get(params: Dict[str, Any]) -> List[Dict[str, Any]]:
     if os.getenv("CASTLIX_OFFLINE") == "1":
         return []
 
     def fetch() -> List[Dict[str, Any]]:
-        try:
-            r = requests.get(API, params={**params, "includeDesc": "true"}, timeout=20)
-            r.raise_for_status()
-            data = r.json()
-            return (data.get("data") or []) if isinstance(data, dict) else []
-        except (requests.RequestException, ValueError) as exc:
-            logger.warning("Comtrade: تعذر الجلب %s: %s", params, exc)
-            return []
+        for attempt in range(len(RETRY_WAITS) + 1):
+            _throttle()
+            try:
+                r = requests.get(API, params={**params, "includeDesc": "true"}, timeout=20)
+                if r.status_code == 429 and attempt < len(RETRY_WAITS):
+                    wait = RETRY_WAITS[attempt]
+                    try:
+                        wait = max(wait, float(r.headers.get("Retry-After") or 0))
+                    except ValueError:
+                        pass
+                    logger.info("Comtrade: 429، إعادة المحاولة بعد %.0f ثانية", wait)
+                    time.sleep(wait)
+                    continue
+                r.raise_for_status()
+                data = r.json()
+                return (data.get("data") or []) if isinstance(data, dict) else []
+            except (requests.RequestException, ValueError) as exc:
+                logger.warning("Comtrade: تعذر الجلب %s: %s", params, exc)
+                return []
+        return []
 
     # بيانات التجارة السنوية لا تتغير يومياً: تُخزن 14 يوماً
     return data_cache.cached("comtrade", params, 14 * data_cache.DAY, fetch) or []
