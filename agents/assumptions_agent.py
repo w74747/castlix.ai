@@ -159,6 +159,7 @@ class AssumptionExtractor:
         findings: List[Dict[str, Any]],
         tracker=None,
         client_figures: str = "",
+        context: str = "",
     ) -> Tuple[Dict[str, Dict[str, Any]], List[str], str]:
         snippets = "\n\n".join(
             f"[{i}] {_tag(f)}{f.get('title', '')} — {f.get('url', '')}\n{f.get('content', '')[:1200]}"
@@ -168,7 +169,8 @@ class AssumptionExtractor:
         prompt = (
             f"المشروع: {project_idea}\nالموقع: {location}\nرأس المال: {cap_txt}\n"
             f"أرقام قدّمها العميل: {client_figures or 'لا يوجد'}\n\n"
-            f"مقتطفات البحث:\n{snippets}"
+            + (f"{context}\n\n" if context else "")
+            + f"مقتطفات البحث:\n{snippets}"
         )
         try:
             raw = self.gateway.generate_with_failover(prompt=prompt, system_prompt=SYSTEM_PROMPT,
@@ -193,13 +195,15 @@ def build_overrides(
     extractor: Optional[AssumptionExtractor] = None,
     client_figures: str = "",
     industry: Optional[str] = None,
+    context: str = "",
 ) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
     """يجمع فرضيات الدولة الرسمية وفرضيات المشروع المستخرجة من البحث في overrides واحد."""
     overrides, notes = macro_overrides(location, project_idea, industry)
     if findings or client_figures:
         ext = extractor or AssumptionExtractor()
+        kw = {"context": context} if context else {}
         project_ov, warns, _unit = ext.extract(project_idea, location, capex_usd, findings, tracker,
-                                               client_figures=client_figures)
+                                               client_figures=client_figures, **kw)
         overrides.update(project_ov)
         notes += warns
     else:
