@@ -50,7 +50,7 @@ from utils.report_pdf import build_project_pdf, short_title
 from utils.fao_data import crop_findings, enabled as fao_enabled, resolve_items as resolve_fao_items
 from utils.imf_data import imf_findings
 from utils.tariff_data import tariff_findings
-from utils.trade_data import M49, trade_findings
+from utils.trade_data import M49, normalize_hs, trade_findings
 from agents.verifier import verify_overrides
 from utils.telegram_text import esc, safe_send
 
@@ -347,7 +347,7 @@ def official_findings(project: str, location: str, plan: Dict[str, Any], tracker
     """مقتطفات رسمية من الواجهات المجانية؛ فشل أي مصدر لا يوقف الباقي."""
     c = resolve_country(location) or {}
     iso3, name_ar = c.get("iso3"), c.get("name_ar", "")
-    hs = [h for h in (plan.get("hs_codes") or []) if isinstance(h, str)]
+    hs = normalize_hs(plan.get("hs_codes"))
     out: List[Dict[str, Any]] = []
 
     def step(name: str, fn, *args):

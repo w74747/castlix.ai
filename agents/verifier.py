@@ -169,10 +169,8 @@ def _ask_llm(rows: List[Dict[str, Any]], overrides: Dict[str, Dict[str, Any]], f
                      f"  تبرير المحلل: {str(ov.get('source', ''))[:300]}\n"
                      f"  المقتطف [{r['ref']}] {f.get('title', '')}: {(f.get('content') or '')[:1200]}")
     try:
-        raw = gateway.generate_with_failover(prompt="\n\n".join(items), system_prompt=VERIFY_PROMPT,
-                                             tracker=tracker, max_tokens=4000)
-        m = re.search(r"\{.*\}", raw or "", re.S)
-        data = json.loads(m.group(0)) if m else {}
+        from utils.llm_gateway import ask_json
+        data = ask_json(gateway, prompt="\n\n".join(items), system_prompt=VERIFY_PROMPT, tracker=tracker)
     except Exception as exc:  # noqa: BLE001
         logger.warning("تعذر تدقيق الفرضيات بالنموذج اللغوي: %s", exc)
         return {}

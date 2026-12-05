@@ -23,7 +23,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from agents.finance_core import describe_reverse
 from utils.damodaran import INDUSTRIES
-from utils.llm_gateway import LLMGateway
+from utils.llm_gateway import LLMGateway, ask_json
 
 logger = logging.getLogger("CastlixStudyTeam")
 
@@ -260,6 +260,9 @@ class StudyTeam:
         self.max_workers = max_workers
 
     # ------------------------------------------------------------------
+    def _ask_json(self, system: str, prompt: str, tracker) -> Dict[str, Any]:
+        return ask_json(self.gateway, prompt=prompt, system_prompt=system, tracker=tracker)
+
     def _ask(self, system: str, prompt: str, tracker, max_tokens: Optional[int] = None) -> str:
         # بلا سقف صغير: التفكير الداخلي لـ Claude يُحتسب ضمن max_tokens (الافتراضي في البوابة 32000)
         return self.gateway.generate_with_failover(prompt=prompt, system_prompt=system,
@@ -275,8 +278,8 @@ class StudyTeam:
 
     def plan(self, project: str, location: str, capital: str, tracker=None) -> Dict[str, Any]:
         try:
-            return _json(self._ask(PLANNER_PROMPT, f"المشروع: {project}\nالموقع: {location}\nرأس المال: {capital}",
-                                   tracker))
+            return self._ask_json(PLANNER_PROMPT, f"المشروع: {project}\nالموقع: {location}\nرأس المال: {capital}",
+                                   tracker)
         except Exception as exc:  # noqa: BLE001
             logger.warning("تعذر التخطيط: %s", exc)
             return {"sector": "", "key_questions": {}, "search_queries": []}
@@ -296,9 +299,9 @@ class StudyTeam:
 
     def _risks(self, ctx: Dict[str, Any], tracker) -> List[Dict[str, Any]]:
         try:
-            data = _json(self._ask(RISK_PROMPT, f"المشروع: {ctx['project']} | {ctx['location']}\n\n"
+            data = self._ask_json(RISK_PROMPT, f"المشروع: {ctx['project']} | {ctx['location']}\n\n"
                                                 f"مؤشرات النموذج:\n{ctx['metrics_block']}\n\nالمقتطفات:\n{ctx['snippets']}",
-                                   tracker))
+                                   tracker)
             risks = [r for r in data.get("risks", []) if isinstance(r, dict) and r.get("risk")]
             for r in risks:
                 r["refs"] = [x for x in (r.get("refs") or []) if isinstance(x, int) and 1 <= x <= ctx["n_sources"]]
@@ -315,12 +318,12 @@ class StudyTeam:
         questions = "\n".join(f"- {q}" for qs in (ctx["plan"].get("key_questions") or {}).values()
                               for q in (qs or [])) or "لا يوجد."
         try:
-            data = _json(self._ask(MISSING_PROMPT,
+            data = self._ask_json(MISSING_PROMPT,
                                    f"المشروع: {ctx['project']} | {ctx['location']}\n\n"
                                    f"مؤشرات النموذج والحساسية العكسية:\n{ctx['metrics_block']}\n\n"
                                    f"الفرضيات منخفضة ومتوسطة الثقة:\n{weak_txt}\n\n"
                                    f"مواضع «تعذّر التحقق» في الأقسام:\n{unv}\n\n"
-                                   f"أسئلة المخطط الجوهرية:\n{questions}", tracker))
+                                   f"أسئلة المخطط الجوهرية:\n{questions}", tracker)
             items = [i for i in data.get("items", []) if isinstance(i, dict) and i.get("item")]
             if items:
                 return items[:8]
@@ -331,9 +334,9 @@ class StudyTeam:
     def _audit(self, ctx: Dict[str, Any], sections: Dict[str, str], tracker) -> List[Dict[str, Any]]:
         body = "\n\n".join(f"=== {k}: {SECTIONS[k]['title']} ===\n{v}" for k, v in sections.items())
         try:
-            data = _json(self._ask(AUDITOR_PROMPT, f"مؤشرات النموذج:\n{ctx['metrics_block']}\n\n"
+            data = self._ask_json(AUDITOR_PROMPT, f"مؤشرات النموذج:\n{ctx['metrics_block']}\n\n"
                                                    f"المقتطفات:\n{ctx['snippets']}\n\nالأقسام:\n{body}",
-                                   tracker))
+                                   tracker)
             return [i for i in data.get("issues", []) if isinstance(i, dict) and i.get("section") in SECTIONS]
         except Exception as exc:  # noqa: BLE001
             logger.warning("تعذر التدقيق: %s", exc)

@@ -266,3 +266,8 @@ def test_pdf_includes_verification_table():
         {"id": "wacc", "label": "معدل الخصم", "value": 0.2133, "ref": None, "status": "official", "note": ""}]}
     raw = build_project_pdf("مصنع", "تشاد", "", findings=[{"url": "https://a.org", "title": "A"}], verification=ver)
     assert len(PdfReader(io.BytesIO(raw)).pages) > 3
+
+
+def test_normalize_hs_codes_from_llm():
+    from utils.trade_data import normalize_hs
+    assert normalize_hs([20130, "0201.30", "020230 لحم بقر مجمد", "0204", "abc", 1207]) == ["020130", "020230", "0204", "1207"]

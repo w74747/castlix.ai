@@ -17,7 +17,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from utils.country_data import macro_overrides
-from utils.llm_gateway import LLMGateway
+from utils.llm_gateway import LLMGateway, ask_json
 
 logger = logging.getLogger("CastlixAssumptions")
 
@@ -173,9 +173,7 @@ class AssumptionExtractor:
             + f"مقتطفات البحث:\n{snippets}"
         )
         try:
-            raw = self.gateway.generate_with_failover(prompt=prompt, system_prompt=SYSTEM_PROMPT,
-                                                      tracker=tracker)
-            data = _parse_json(raw)
+            data = ask_json(self.gateway, prompt=prompt, system_prompt=SYSTEM_PROMPT, tracker=tracker)
         except Exception as exc:  # noqa: BLE001
             logger.error("فشل استخراج الفرضيات: %s", exc)
             return {}, [f"تعذّر استخراج الفرضيات التشغيلية من البحث ({type(exc).__name__})."], "وحدة"
