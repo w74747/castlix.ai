@@ -33,6 +33,7 @@ from telegram.ext import (
 
 import config
 from agents.assumptions_agent import build_overrides
+from agents.capex_agent import apply_rent_to_opex, estimate_capex
 from agents.chat_orchestrator import ChatOrchestrator
 from agents.finance import FinancialModelingAgent, parse_capital
 from agents.market import MarketResearchAgent
@@ -433,6 +434,25 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
             tracker.stage("client_files", f"ok: {len(cdocs)} ملف، {len(cf)} مقتطف")
             data_notes.append("اعتُمدت ملفات العميل مصدراً للمعلومات: " + "، ".join(d["name"] for d in cdocs) + ".")
 
+        # 1-د. رأس المال بنداً بنداً: تسعير المعدات والإنشاء والإيجار والرسوم من بحث ويب مخصص لكل بند
+        capex_bd = None
+        if (config.TAVILY_API_KEY or config.EXA_API_KEY) and team.gateway.available_any():
+            await safe_send(bot, chat_id, f"💰 <b>{esc(title)}</b>\nجاري تسعير المعدات والإنشاء والإيجارات من السوق...")
+            try:
+                capex_bd = await asyncio.to_thread(
+                    estimate_capex, data["project_idea"], data["location"], data.get("capital", ""),
+                    market.get("findings") or [], tracker, data.get("known_figures") or "", plan)
+                if capex_bd:
+                    market["findings"] = (market.get("findings") or []) + capex_bd.findings
+                    data_notes.extend(capex_bd.notes)
+                    tracker.stage("capex", f"ok: {len(capex_bd.items)} بند، {capex_bd.totals()['base']:,.0f} دولار، "
+                                           f"{capex_bd.sourced_share():.0%} بأسعار منشورة")
+                else:
+                    tracker.stage("capex", "empty")
+            except Exception as exc:
+                logger.exception("capex error")
+                tracker.stage("capex", f"failed: {type(exc).__name__}")
+
         # 2. استخراج الفرضيات من البحث وبيانات الدولة الرسمية (لا رقم بلا مصدر)
         overrides: Dict[str, Dict[str, Any]] = {}
         try:
@@ -447,7 +467,9 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 None,
                 data.get("known_figures") or "",
                 plan.get("industry"),
+                capex_bd.context_for_assumptions() if capex_bd else "",
             )
+            data_notes.extend(apply_rent_to_opex(overrides, capex_bd))
             tracker.stage("assumptions", f"ok: {len(overrides)} فرضية من البحث/البيانات الرسمية")
             data_notes.extend(notes)
         except Exception as exc:
@@ -461,6 +483,8 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 overrides, vnotes, vreport = await asyncio.to_thread(
                     verify_overrides, overrides, market.get("findings") or [], tracker)
                 verification = vreport.to_dict()
+                if capex_bd and capex_bd.verify_rows:
+                    verification["rows"] += capex_bd.verify_rows
                 data_notes.extend(vnotes)
                 tracker.stage("verifier", f"ok: {vreport.checked} مُدقق، {vreport.count('unsupported')} غير مدعوم")
             except Exception as exc:
@@ -477,7 +501,8 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 data.get("capital", "ابحث أنت"),
                 market or None,
                 overrides or None,
-                tracker
+                tracker,
+                capex_bd,
             )
             tracker.stage("finance", "ok")
             buf = BytesIO(fin.file_bytes)

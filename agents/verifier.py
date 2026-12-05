@@ -28,7 +28,7 @@ LABELS = {
 STATUS_AR = {
     "matched": "مطابق للمصدر", "derived": "مشتق من المصدر", "unsupported": "غير مدعوم بالمصدر",
     "official": "من مصدر رسمي مباشر", "client": "مقدّم من العميل", "estimate": "تقدير بلا مصدر",
-    "unchecked": "لم يُتحقق منه",
+    "unchecked": "لم يُتحقق منه", "breakdown": "مجموع بنود مسعّرة (كل بند مدقق)",
 }
 _OFFICIAL_HINTS = ("البنك الدولي", "worldbank", "صندوق النقد", "imf.org", "Damodaran", "pwc.com")
 _REF = re.compile(r"^\s*\[(\d{1,3})\]")
@@ -104,6 +104,8 @@ def _classify(key: str, ov: Dict[str, Any], findings: List[Dict[str, Any]]) -> T
             return ("matched" if literal_match(float(ov["base"]), f.get("content") or "") else "pending"), n
     if src.startswith("مدخل العميل"):
         return "client", None
+    if src.startswith("مجموع") and "بنداً مسعّراً" in src:
+        return "breakdown", None
     if any(h in src for h in _OFFICIAL_HINTS):
         return "official", None
     if "تقدير" in src or not src:

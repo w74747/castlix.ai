@@ -845,6 +845,43 @@ CHAPTER_DESC = {
 }
 
 
+def _capex_block(bd: Optional[Dict[str, Any]], W: float) -> List[Flowable]:
+    """جدول تفصيل رأس المال بنداً بنداً (من agents/capex_agent)، مع إحالة كل سعر إلى مصدره."""
+    if not bd or not bd.get("items"):
+        return []
+    t = bd.get("totals") or {}
+    drives = bd.get("drives", True)
+    intro = (f"قُدّر رأس المال بتسعير كل بند من بحث مخصص في أسعار السوق، على أساس الحجم: {clean(bd.get('scale')) or '—'}. "
+             f"{float(bd.get('sourced_share') or 0):.0%} من قيمة البنود بأسعار منشورة، والباقي تقدير موسوم بثقة منخفضة. "
+             "المتفائل بأدنى الأسعار المرصودة، والمتشائم بأعلاها.")
+    if not drives:
+        intro += " رأس المال المعتمد في النموذج هو ما حدده العميل، وهذا الجدول للمقارنة وتوزيع البنود."
+    out: List[Flowable] = [RTLText("تفصيل النفقات الرأسمالية", size=12.5, font=FONT_BOLD, color=HEAD, space_after=1),
+                           RTLText(intro, size=9, color=MUTED, space_after=6)]
+    rows = [["البند", "الكمية", "سعر الوحدة", "الإجمالي", "النطاق", "الثقة", "المصدر"]]
+    for it in bd["items"]:
+        kind = it.get("kind", "item")
+        qty = f"{it['qty']:.0%}" if kind != "item" else f"{it['qty']:,.4g} {clean(it.get('unit', ''))}"
+        price = "—" if kind != "item" else _money(it.get("unit_price"))
+        ref = f"[{it['ref']}]" if it.get("ref") else ("تقدير" if kind == "item" else "معياري")
+        name = clean(it["name"]) + (f" ({clean(it['spec'])})" if it.get("spec") else "")
+        rows.append([name, qty, price, _money(it.get("total")),
+                     f"من {_money(it.get('total_low'))} إلى {_money(it.get('total_high'))}",
+                     CONF_AR.get(it.get("confidence", "Low"), it.get("confidence", "")), ref])
+    rows.append([RTLText("الإجمالي", size=8.5, font=FONT_BOLD, color=HEAD, space_after=0), "", "",
+                 RTLText(_money(t.get("base")), size=8.5, font=FONT_BOLD, color=HEAD, space_after=0),
+                 f"من {_money(t.get('low'))} إلى {_money(t.get('high'))}", "", ""])
+    out.append(rtl_table(rows, [2.7, 1.1, 1.0, 1.1, 1.9, 0.95, 0.75], W, size=8))
+    if float(bd.get("rent_monthly") or 0) > 0:
+        r = float(bd["rent_monthly"])
+        ref = f" [{bd['rent_ref']}]" if bd.get("rent_ref") else ""
+        out.append(RTLText(f"الإيجار الشهري المسعّر {_money(r)} دولار{ref} ({_money(r * 12)} دولار سنوياً) "
+                           "يدخل ضمن المصروفات الثابتة، ولا يدخل رأس المال إلا تأمينه ومقدّمه.",
+                           size=9, color=MUTED, space_before=4))
+    out.append(Spacer(1, 12))
+    return out
+
+
 def build_project_pdf(
     project: str,
     location: str,
@@ -997,6 +1034,7 @@ def build_project_pdf(
 
         # ---- المالية ----
         chapter("financial", SECTIONS["financial"]["title"], "ثلاثة سيناريوهات وتحليل حساسية على جدول البيانات المالية المرفق.")
+        story += _capex_block(metrics.get("capex_breakdown"), W)
         story.append(RTLText("مقارنة السيناريوهات", size=12.5, font=FONT_BOLD, color=HEAD, space_after=4))
         rows = [["المؤشر", "متشائم", "أساس", "متفائل"]]
         for lab, key, f in (("صافي القيمة الحالية (دولار)", "npv_tv", _money), ("معدل العائد الداخلي", "irr_tv", _pct),

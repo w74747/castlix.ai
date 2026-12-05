@@ -141,6 +141,14 @@ def metrics_block(metrics: Dict[str, Any], scenarios: Dict[str, Dict[str, Any]],
         f"- استغلال التعادل: {_fmt_pct(metrics.get('break_even_util'))}",
         f"- الفرضيات الموثقة بمصدر: {total - undocumented} من {total}",
     ]
+    bd = metrics.get("capex_breakdown") or {}
+    if bd.get("items"):
+        lines.append(f"- تفصيل رأس المال من أسعار السوق (الحجم: {bd.get('scale', '')}):")
+        for it in bd["items"]:
+            ref = f" [{it['ref']}]" if it.get("ref") else (" (تقدير)" if it.get("kind") == "item" else "")
+            lines.append(f"  {it['name']}: {it['total']:,.0f} دولار{ref}")
+        if bd.get("rent_monthly"):
+            lines.append(f"  الإيجار الشهري للمقر: {bd['rent_monthly']:,.0f} دولار (ضمن المصروفات الثابتة)")
     for name in ("Downside", "Upside"):
         sc = scenarios.get(name) or {}
         if sc:

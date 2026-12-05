@@ -571,6 +571,76 @@ def _sheet_sensitivity(wb: Workbook, items: List[Assumption]) -> Dict[str, Any]:
     return {"scenarios": scen, "tornado": tor, "reverse": rev}
 
 
+def _sheet_capex(wb: Workbook, bd: Dict[str, Any], drives: bool, client_capex: Optional[float]) -> Optional[int]:
+    """ورقة تفصيل رأس المال بصيغ حية. يعيد رقم صف الإجمالي (لربط فرضية رأس المال به)."""
+    ws = wb.create_sheet("CapEx")
+    ws.sheet_view.rightToLeft = True
+    ws["A1"].value = "تفصيل النفقات الرأسمالية من أسعار السوق"
+    ws["A1"].font = F_TITLE
+    ws["A2"].value = f"الحجم المفترض: {bd.get('scale') or '—'}"
+    ws["A2"].font = F_NOTE
+    ws["A3"].value = ("إجمالي البند = الكمية × سعر الوحدة. المتفائل بأدنى الأسعار والمتشائم بأعلاها. "
+                      + ("فرضية رأس المال (CAP-01) مرتبطة بإجمالي هذه الورقة." if drives else
+                         f"رأس المال المعتمد في النموذج هو ما أدخله العميل ({client_capex or 0:,.0f} دولار)؛ "
+                         "هذه الورقة للمقارنة وتوزيع البنود."))
+    ws["A3"].font = F_NOTE
+    _hdr(ws, 5, ["#", "الفئة", "البند", "الكمية", "الوحدة", "سعر الوحدة (أساس)", "سعر أدنى", "سعر أعلى",
+                 "الإجمالي (أساس)", "الإجمالي (متفائل)", "الإجمالي (متشائم)", "المصدر", "الثقة"])
+    r = 6
+    item_rows: List[int] = []
+    imported_rows: List[int] = []
+    for n, it in enumerate(bd.get("items") or [], 1):
+        kind = it.get("kind", "item")
+        pct = kind in ("landed", "contingency")
+        _put(ws, f"A{r}", n, F_TXT, NF_INT, align="center")
+        _put(ws, f"B{r}", it.get("category_ar", ""), F_TXT)
+        _put(ws, f"C{r}", it["name"] + (f" — {it['spec']}" if it.get("spec") else ""), F_TXT)
+        _put(ws, f"D{r}", it["qty"], F_IN, NF_PCT if pct else "#,##0.##", align="center")
+        _put(ws, f"E{r}", it["unit"], F_NOTE, align="center")
+        if kind == "landed":
+            for col, src in (("F", "I"), ("G", "J"), ("H", "K")):
+                _put(ws, f"{col}{r}", "=" + "+".join(f"{src}{x}" for x in imported_rows), F_BOLD, NF_USD)
+        elif kind == "contingency":
+            for col, src in (("F", "I"), ("G", "J"), ("H", "K")):
+                _put(ws, f"{col}{r}", f"=SUM({src}6:{src}{r - 1})", F_BOLD, NF_USD)
+        else:
+            _put(ws, f"F{r}", it["unit_price"], F_IN, NF_USD)
+            _put(ws, f"G{r}", it["low"], F_IN, NF_USD)
+            _put(ws, f"H{r}", it["high"], F_IN, NF_USD)
+            item_rows.append(r)
+            if it.get("imported"):
+                imported_rows.append(r)
+        _put(ws, f"I{r}", f"=D{r}*F{r}", F_BOLD, NF_USD)
+        _put(ws, f"J{r}", f"=D{r}*G{r}", F_TXT, NF_USD)
+        _put(ws, f"K{r}", f"=D{r}*H{r}", F_TXT, NF_USD)
+        _put(ws, f"L{r}", it.get("source", ""), F_NOTE)
+        _put(ws, f"M{r}", it.get("confidence", "Low"), F_IN, align="center")
+        r += 1
+    tot = r
+    _put(ws, f"C{tot}", "إجمالي النفقات الرأسمالية", F_BOLD, fill=FILL_GOLD)
+    for col in "IJK":
+        _put(ws, f"{col}{tot}", f"=SUM({col}6:{col}{tot - 1})", F_BOLD, NF_USD, fill=FILL_GOLD)
+    ws.conditional_formatting.add(f"M6:M{tot - 1}", CellIsRule(operator="equal", formula=['"Low"'], fill=FILL_WARN))
+    rent_m = float(bd.get("rent_monthly") or 0)
+    if rent_m > 0:
+        ws[f"C{tot + 2}"].value = (f"الإيجار الشهري المسعّر {rent_m:,.0f} دولار ({rent_m * 12:,.0f} سنوياً) "
+                                   "يدخل المصروفات الثابتة، وتأمينه ومقدّمه فقط ضمن رأس المال.")
+        ws[f"C{tot + 2}"].font = F_NOTE
+    if not drives and client_capex:
+        _put(ws, f"C{tot + 1}", "رأس المال المدخل من العميل", F_TXT)
+        _put(ws, f"I{tot + 1}", client_capex, F_IN, NF_USD)
+    for col, w in zip("ABCDEFGHIJKLM", (5, 18, 46, 10, 14, 15, 14, 14, 16, 16, 16, 60, 9)):
+        ws.column_dimensions[col].width = w
+    ws.freeze_panes = "D6"
+    return tot
+
+
+def _as_dict(bd: Any) -> Optional[Dict[str, Any]]:
+    if bd is None:
+        return None
+    return bd.to_dict() if hasattr(bd, "to_dict") else dict(bd)
+
+
 # ---------------------------------------------------------------------------
 # الوكيل
 # ---------------------------------------------------------------------------
@@ -586,6 +656,7 @@ class FinanceResult:
     tornado: List[Dict[str, Any]] = field(default_factory=list)
     reverse: List[Dict[str, Any]] = field(default_factory=list)       # الحساسية العكسية لأهم 3 افتراضات
     assumptions: List[Dict[str, Any]] = field(default_factory=list)  # سجل الفرضيات للتقرير
+    capex_breakdown: Optional[Dict[str, Any]] = None                  # تفصيل رأس المال بنداً بنداً (agents/capex_agent)
 
 
 class FinancialModelingAgent:
@@ -596,13 +667,29 @@ class FinancialModelingAgent:
         project_idea: str, 
         location: str, 
         capital_text: str,
-        overrides: Optional[Dict[str, Dict[str, Any]]] = None
+        overrides: Optional[Dict[str, Dict[str, Any]]] = None,
+        capex_breakdown: Any = None,
     ) -> Tuple[Workbook, List[Assumption], List[str], str]:
         capex_usd, capex_note = parse_capital(capital_text)
         warnings: List[str] = []
+        bd = _as_dict(capex_breakdown)
+        drives = bool(bd) and capex_usd is None
+        if drives:
+            t = bd["totals"]
+            share = float(bd.get("sourced_share") or 0)
+            overrides = dict(overrides or {})
+            overrides["capex"] = {
+                "base": t["base"], "down": max(t["high"], t["base"]), "up": min(t["low"], t["base"]),
+                "confidence": "Medium" if share >= 0.6 else "Low",
+                "source": (f"مجموع {sum(1 for i in bd['items'] if i.get('kind') == 'item')} بنداً مسعّراً من أسعار السوق "
+                           f"({share:.0%} من القيمة بأسعار منشورة)، شاملاً الشحن والتركيب والطوارئ — التفصيل في ورقة CapEx"),
+            }
         if capex_usd is None:
             est = (overrides or {}).get("capex")
-            if est:
+            if drives:
+                warnings.append(f"رأس المال غير محدد ({capex_note}) — حُسب بنداً بنداً من أسعار السوق: "
+                                f"{est['base']:,.0f} دولار (ثقة {est['confidence']}).")
+            elif est:
                 warnings.append(f"رأس المال غير محدد ({capex_note}) — قُدِّر من البحث بـ {est['base']:,.0f} دولار (ثقة {est.get('confidence', 'Low')}).")
             else:
                 warnings.append(f"رأس المال غير محدد ({capex_note}) — استُخدم افتراض 500,000 دولار بثقة Low.")
@@ -611,10 +698,20 @@ class FinancialModelingAgent:
         _sheet_assumptions(wb, items, project_idea)
         _sheet_model(wb)
         _sheet_checks(wb)
-        _sheet_summary(wb, project_idea, location, capex_note)
+        _sheet_summary(wb, project_idea, location, capex_note if not drives else "مجموع بنود ورقة CapEx")
         sens = _sheet_sensitivity(wb, items)
         wb._castlix_sens = sens  # type: ignore[attr-defined]
         wb.move_sheet("Sensitivity", offset=-(len(wb.sheetnames) - 3))  # الترتيب: Summary, Assumptions, Sensitivity, Model, Checks
+        if bd:
+            tot = _sheet_capex(wb, bd, drives, capex_usd)
+            wb.move_sheet("CapEx", offset=-(len(wb.sheetnames) - 4))  # بعد Sensitivity
+            if drives and tot:
+                ws = wb["Assumptions"]
+                r = ROW["capex"]
+                for col, src in (("D", "I"), ("E", "K"), ("F", "J")):
+                    ws[f"{col}{r}"].value = f"=CapEx!${src}${tot}"
+                    ws[f"{col}{r}"].font = F_LINK
+                ws[f"D{r}"].fill = FILL_KEY
         wb.active = 0
         return wb, items, warnings, capex_note
 
@@ -625,10 +722,11 @@ class FinancialModelingAgent:
         capital_text: str,
         market_data: Optional[Dict[str, Any]] = None,
         overrides: Optional[Dict[str, Dict[str, Any]]] = None,
-        tracker=None
+        tracker=None,
+        capex_breakdown: Any = None,
     ) -> FinanceResult:
         logger.info("بناء النموذج المالي لـ: %s", project_idea)
-        wb, items, warnings, _ = self.build_workbook(project_idea, location, capital_text, overrides)
+        wb, items, warnings, _ = self.build_workbook(project_idea, location, capital_text, overrides, capex_breakdown)
         buf = io.BytesIO()
         wb.save(buf)
         full = run_model(params_for(items, "base"))
@@ -643,6 +741,10 @@ class FinancialModelingAgent:
         ]
         units = {a.key: a.unit for a in items}
         base["units"] = {"volume": units.get("capacity", ""), "price": units.get("price", "")}
+        bd = _as_dict(capex_breakdown)
+        if bd:
+            bd["drives"] = parse_capital(capital_text)[0] is None
+            base["capex_breakdown"] = bd
         undocumented = sum(1 for a in items if a.confidence == "Low")
         if undocumented:
             warnings.append(f"{undocumented} من {len(items)} فرضية غير موثقة (Low) — النتائج أولية فقط.")
@@ -655,6 +757,7 @@ class FinancialModelingAgent:
             total_assumptions=len(items), 
             warnings=warnings,
             capital_usd=base["capex"],
+            capex_breakdown=bd,
             tornado=sens.get("tornado", []),
             reverse=sens.get("reverse", []),
             assumptions=[
