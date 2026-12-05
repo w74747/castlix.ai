@@ -13,10 +13,13 @@ from __future__ import annotations
 import logging
 import os
 import re
-from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
+
+from utils import data_cache
+from utils.damodaran import SIZE_PREMIUM, SOURCE as DAMODARAN_SOURCE, match_industry, sector_cost_of_equity
+from utils.imf_data import forecast as imf_forecast
 
 logger = logging.getLogger("CastlixCountryData")
 
@@ -123,8 +126,47 @@ OFFICIAL_DOMAINS: Dict[str, List[str]] = {
     "BHR": ["data.gov.bh", "cbb.gov.bh", "moic.gov.bh"],
     "EGY": ["capmas.gov.eg", "cbe.org.eg", "gafi.gov.eg"],
     "JOR": ["dos.gov.jo", "cbj.gov.jo"],
+    # بوابات الإحصاء الوطنية والبنوك المركزية لبقية الدول المدعومة
+    "MAR": ["hcp.ma", "bkam.ma"],
+    "TUN": ["ins.tn", "bct.gov.tn"],
+    "DZA": ["ons.dz", "bank-of-algeria.dz"],
+    "IRQ": ["cosit.gov.iq", "cbi.iq"],
+    "SDN": ["cbs.gov.sd", "cbos.gov.sd"],
+    "LBN": ["cas.gov.lb", "bdl.gov.lb"],
+    "TUR": ["tuik.gov.tr", "tcmb.gov.tr"],
+    "PAK": ["pbs.gov.pk", "sbp.org.pk"],
+    "IND": ["mospi.gov.in", "rbi.org.in"],
+    "NGA": ["nigerianstat.gov.ng", "cbn.gov.ng"],
+    "ETH": ["statsethiopia.gov.et", "nbe.gov.et"],
+    "KEN": ["knbs.or.ke", "centralbank.go.ke"],
+    "TZA": ["nbs.go.tz", "bot.go.tz"],
+    "SEN": ["ansd.sn"],
+    "CMR": ["ins-cameroun.cm"],
+    "TCD": ["inseed.td"],
+    "NER": ["stat-niger.org"],
+    "MLI": ["instat-mali.org"],
+    "BFA": ["insd.bf"],
+    "MRT": ["ansade.mr"],
+    "CHN": ["stats.gov.cn"],
+    "USA": ["census.gov", "bls.gov", "usda.gov"],
+    "GBR": ["ons.gov.uk"],
+    "DEU": ["destatis.de"],
+    # المنظمات الإقليمية في غرب ووسط أفريقيا
+    "_AFR": ["beac.int", "bceao.int", "afdb.org"],
 }
-GLOBAL_DOMAINS = ["worldbank.org", "imf.org", "comtrade.un.org", "fao.org", "unido.org", "oecd.org"]
+GLOBAL_DOMAINS = ["worldbank.org", "imf.org", "comtrade.un.org", "fao.org", "unido.org", "oecd.org",
+                  "wto.org", "intracen.org", "unctad.org"]
+
+_AFRICA = {"TCD", "CMR", "NER", "MLI", "BFA", "SEN", "MRT", "NGA", "ETH", "KEN", "TZA", "SOM", "DJI", "SDN"}
+
+
+def official_domains(iso3: Optional[str]) -> List[str]:
+    """نطاقات الجهات الرسمية للدولة (الإحصاء الوطني والبنك المركزي) + الإقليمية + المنظمات الدولية."""
+    out = list(OFFICIAL_DOMAINS.get(iso3 or "", []))
+    if iso3 in _AFRICA:
+        out += OFFICIAL_DOMAINS["_AFR"]
+    return out + GLOBAL_DOMAINS
+
 
 # المؤشر ← (الرمز، الوصف، عدد السنوات للمتوسط). التضخم يُؤخذ متوسط 5 سنوات لأن سنة واحدة مضللة
 INDICATORS = {
@@ -146,11 +188,16 @@ def resolve_country(location: str) -> Optional[Dict[str, str]]:
     return None
 
 
-@lru_cache(maxsize=256)
 def _wb_value(iso3: str, indicator: str, years: int = 1) -> Optional[Tuple[float, str]]:
-    """أحدث قيمة، أو متوسط آخر `years` قيم متاحة (يعيد القيمة ونطاق السنوات)."""
+    """أحدث قيمة، أو متوسط آخر `years` قيم متاحة (يعيد القيمة ونطاق السنوات). مخزنة مؤقتاً 7 أيام."""
     if os.getenv("CASTLIX_OFFLINE") == "1":
         return None
+    got = data_cache.cached("worldbank", [iso3, indicator, years], 7 * data_cache.DAY,
+                            lambda: _wb_fetch(iso3, indicator, years))
+    return tuple(got) if got else None
+
+
+def _wb_fetch(iso3: str, indicator: str, years: int) -> Optional[Tuple[float, str]]:
     try:
         r = requests.get(WB_URL.format(iso3=iso3, ind=indicator, n=years), timeout=10)
         r.raise_for_status()
@@ -191,7 +238,8 @@ def _clamp(v: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, v))
 
 
-def macro_overrides(location: str) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
+def macro_overrides(location: str, project: str = "", industry: Optional[str] = None
+                    ) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
     """
     يحوّل بيانات الدولة الرسمية إلى overrides لسجل الفرضيات في finance.py.
     يعيد (overrides, ملاحظات).
@@ -205,7 +253,15 @@ def macro_overrides(location: str) -> Tuple[Dict[str, Dict[str, Any]], List[str]
 
     ov: Dict[str, Dict[str, Any]] = {}
     v = data["values"]
-    if "inflation" in v:
+    # التضخم: توقعات صندوق النقد للسنوات الخمس القادمة أولاً (النموذج ينظر للمستقبل)، ثم متوسط البنك الدولي التاريخي
+    imf = imf_forecast("PCPIPCH", c["iso3"])
+    if imf:
+        infl = _clamp(imf["value"], 0.0, 0.5)
+        ov["inflation"] = {"base": infl, "down": infl + 0.015, "up": max(0.0, infl - 0.005),
+                           "source": f"صندوق النقد الدولي (WEO)، توقعات {imf['label']}، {c['name_ar']} "
+                                     f"متوسط {imf['years']}: {imf['url']}",
+                           "confidence": "High"}
+    elif "inflation" in v:
         infl = _clamp(v["inflation"]["value"], 0.0, 0.5)
         ov["inflation"] = {"base": infl, "down": infl + 0.015, "up": max(0.0, infl - 0.005),
                            "source": v["inflation"]["source"], "confidence": "High"}
@@ -222,9 +278,12 @@ def macro_overrides(location: str) -> Tuple[Dict[str, Dict[str, Any]], List[str]
     crp = country_risk_premium(c["iso3"])
     if crp:
         val, src, conf = crp
-        w = BASE_DISCOUNT + val
+        ind = match_industry(project, industry)
+        beta, coe = sector_cost_of_equity(ind)
+        w = coe + val + SIZE_PREMIUM
         ov["wacc"] = {"base": w, "down": w + 0.02, "up": max(0.06, w - 0.015),
-                      "source": f"معدل خصم = معدل أساس {BASE_DISCOUNT:.0%} لمشروع صغير + {src}",
+                      "source": (f"معدل خصم = تكلفة حقوق الملكية لقطاع «{ind}» {coe:.2%} (بيتا {beta:.2f}؛ "
+                                 f"{DAMODARAN_SOURCE}) + {src} + علاوة حجم وسيولة لمشروع صغير {SIZE_PREMIUM:.0%}"),
                       "confidence": conf}
     missing = [k for k in ("inflation", "interest", "tax", "wacc") if k not in ov]
     if missing:

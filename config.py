@@ -49,6 +49,7 @@ TOGETHER_API_KEY = os.getenv("TOGETHER_API_KEY")
 
 # البحث والشرائح والمستندات
 TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
+EXA_API_KEY = os.getenv("EXA_API_KEY")
 GAMMA_API_KEY = os.getenv("GAMMA_API_KEY")
 LLAMA_CLOUD_API_KEY = os.getenv("LLAMA_CLOUD_API_KEY")
 PERPLEXITY_API_KEY = os.getenv("PERPLEXITY_API_KEY")
@@ -80,6 +81,7 @@ COST_LOG_PATH = os.getenv("COST_LOG_PATH", "data/costs.jsonl")
 PRICES = {
     "tavily_usd_per_credit": _float("TAVILY_USD_PER_CREDIT", 0.008),
     "perplexity_usd_per_call": _float("PERPLEXITY_USD_PER_CALL", 0.005),
+    "exa_usd_per_call": _float("EXA_USD_PER_CALL", 0.007),
     "llama_usd_per_page": _float("LLAMA_USD_PER_PAGE", 0.003),
     "gamma_usd_per_credit": _float("GAMMA_USD_PER_CREDIT", 0.0),
     "llm_usd_per_mtok_in": _float("LLM_USD_PER_MTOK_IN", 4.0),
@@ -97,4 +99,8 @@ def missing_features() -> List[str]:
         out.append("العرض التقديمي (GAMMA_API_KEY)")
     if not LLAMA_CLOUD_API_KEY:
         out.append("قراءة المستندات (LLAMA_CLOUD_API_KEY)")
+    if not EXA_API_KEY:
+        out.append("بحث Exa الإضافي (EXA_API_KEY)")
+    if not (os.getenv("FAOSTAT_TOKEN") or (os.getenv("FAOSTAT_USERNAME") and os.getenv("FAOSTAT_PASSWORD"))):
+        out.append("بيانات المحاصيل FAOSTAT (FAOSTAT_USERNAME و FAOSTAT_PASSWORD)")
     return out

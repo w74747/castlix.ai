@@ -12,8 +12,11 @@ def test_wacc_includes_country_risk():
     ov, _ = country_data.macro_overrides("تشاد")
     assert 0.19 < ov["wacc"]["base"] < 0.24 and ov["wacc"]["confidence"] == "Medium"   # متوسط دول الجوار
     assert ov["tax"]["base"] == 0.35
-    ov, _ = country_data.macro_overrides("سلطنة عمان")
-    assert abs(ov["wacc"]["base"] - (0.10 + 0.0285)) < 1e-9 and ov["wacc"]["confidence"] == "High"
+    ov, _ = country_data.macro_overrides("سلطنة عمان")       # بلا قطاع: متوسط السوق
+    assert abs(ov["wacc"]["base"] - (0.0837 + 0.0285 + 0.02)) < 1e-9 and ov["wacc"]["confidence"] == "High"
+    ov, _ = country_data.macro_overrides("تشاد", "مصنع استخلاص زيت السمسم")   # قطاع الصناعات الغذائية
+    assert abs(ov["wacc"]["base"] - (0.0666 + (0.0971 + 0.1295) / 2 + 0.02)) < 1e-9
+    assert "Food Processing" in ov["wacc"]["source"] and "Damodaran" in ov["wacc"]["source"]
 
 
 def test_country_names_do_not_collide():
