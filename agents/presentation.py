@@ -656,7 +656,63 @@ def _pdf(meta: Dict[str, str], slides: List[Dict[str, Any]]) -> bytes:
 
 
 # ---------------------------------------------------------------------------
-def build_deck(project: str, location: str, capital: str, draft=None, **kw) -> Deck:
-    """يبني العرض بصيغتي PPTX وPDF من نفس المحتوى. متزامن: استدعِه عبر asyncio.to_thread."""
+def _notes(sd: Dict[str, Any], meta: Dict[str, str]) -> str:
+    """نص الشريحة في ملاحظات المتحدث، ليبقى قابلاً للنسخ والبحث رغم أن الشريحة صورة."""
+    k = sd["kind"]
+    if k == "cover":
+        return f"{meta['short']}\nالموقع: {meta['location']}\nالتاريخ: {meta['date']}"
+    lines = [sd.get("title", "")]
+    if k == "verdict":
+        lines += [sd["verdict"], sd["text"]] + [f"{a}: {b}" for a, b in sd["kpis"]]
+    elif k == "points":
+        lines += [f"• {_plain(p)}" for p in sd["points"]]
+    elif k == "financial":
+        lines += [f"{a}: {b}" for a, b in sd["kpis"]] + [" | ".join(r) for r in sd["table"]]
+    elif k == "table":
+        lines += [" | ".join(c[1] if isinstance(c, tuple) else str(c) for c in r) for r in sd["rows"]]
+    elif k == "tornado":
+        lines += [clean(i.get("label", "")) for i in sd["items"]]
+    if sd.get("text") and k == "closing":
+        lines.append(sd["text"])
+    if sd.get("note"):
+        lines.append(sd["note"])
+    return "\n".join(x for x in lines if x)
+
+
+def _pptx_from_pdf(pdf: bytes, meta: Dict[str, str], slides: List[Dict[str, Any]], scale: float = 2.0) -> bytes:
+    """PowerPoint شرائحه صور شرائح PDF نفسها: الخط والتصميم متطابقان على أي جهاز أو برنامج،
+    لأن معظم البرامج (معاينة الجوال، Keynote، وبعض نسخ PowerPoint) تتجاهل الخطوط المضمّنة."""
+    import pypdfium2 as pdfium
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    prs = Presentation()
+    prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
+    doc = pdfium.PdfDocument(pdf)
+    try:
+        for i, sd in enumerate(slides):
+            img = doc[i].render(scale=scale).to_pil()
+            buf = io.BytesIO()
+            img.save(buf, format="PNG", optimize=True)
+            buf.seek(0)
+            sl = prs.slides.add_slide(prs.slide_layouts[6])
+            sl.shapes.add_picture(buf, 0, 0, prs.slide_width, prs.slide_height)
+            sl.notes_slide.notes_text_frame.text = _notes(sd, meta)
+    finally:
+        doc.close()
+    prs.core_properties.title = f"عرض بيانات مشروع — {meta['short']}"
+    prs.core_properties.author = "Castlix"
+    out = io.BytesIO()
+    prs.save(out)
+    return out.getvalue()
+
+
+def build_deck(project: str, location: str, capital: str, draft=None, editable: bool = False, **kw) -> Deck:
+    """يبني العرض بصيغتي PPTX وPDF من نفس المحتوى. متزامن: استدعِه عبر asyncio.to_thread.
+
+    editable=False (الافتراضي): شرائح PowerPoint صور مطابقة لملف PDF بخط Tajawal.
+    editable=True: نصوص وجداول ورسوم قابلة للتعديل (يظهر الخط صحيحاً فقط حيث يتوفر Tajawal)."""
     meta, slides = build_slides(project, location, capital, draft, **kw)
-    return Deck(pptx=_pptx(meta, slides), pdf=_pdf(meta, slides), slides=len(slides))
+    pdf = _pdf(meta, slides)
+    pptx = _pptx(meta, slides) if editable else _pptx_from_pdf(pdf, meta, slides)
+    return Deck(pptx=pptx, pdf=pdf, slides=len(slides))
