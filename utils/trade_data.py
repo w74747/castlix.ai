@@ -34,7 +34,25 @@ M49: Dict[str, int] = {
     "CHN": 156, "USA": 842, "GBR": 826, "DEU": 276,
 }
 
-_HS = re.compile(r"^\d{6}$")
+_HS = re.compile(r"^(\d{4}|\d{6})$")
+
+
+def normalize_hs(codes: Any) -> List[str]:
+    """ينقّي رموز HS من مخرجات النموذج اللغوي: يقبل الأرقام والنصوص مثل «0201.30» أو «020130 لحم بقر»،
+    ويعيد الصفر البادئ الذي يضيع حين يُكتب الرمز رقماً (20130 ← 020130)."""
+    out: List[str] = []
+    for h in codes or []:
+        m = re.search(r"\d[\d.\s]{2,8}\d", str(h))
+        if not m:
+            continue
+        d = re.sub(r"\D", "", m.group(0))
+        if len(d) in (3, 5):
+            d = "0" + d
+        if len(d) > 6:
+            d = d[:6]
+        if _HS.match(d) and d not in out:
+            out.append(d)
+    return out
 
 
 def _get(params: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -147,9 +165,7 @@ def top_importers(hs: str, n: int = 8) -> Optional[Dict[str, Any]]:
 def trade_findings(hs_codes: List[str], iso3: Optional[str], name_ar: str = "") -> List[Dict[str, Any]]:
     """مقتطفات رسمية لكل رمز HS صالح (حتى 3 رموز)."""
     out: List[Dict[str, Any]] = []
-    for hs in [h.strip().replace(".", "") for h in hs_codes if isinstance(h, str)][:3]:
-        if not _HS.match(hs):
-            continue
+    for hs in normalize_hs(hs_codes)[:3]:
         if iso3:
             ex = exports_of(iso3, hs, name_ar or iso3)
             if ex:

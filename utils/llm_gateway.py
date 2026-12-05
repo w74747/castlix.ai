@@ -6,8 +6,11 @@ llm_gateway.py — بوابة النماذج اللغوية الموحدة مع 
 * أسماء النماذج وترتيب المزودين قابلة للضبط من متغيرات البيئة، حتى لا يتوقف النظام
   عند تقاعد نموذج مرة أخرى (كما حدث مع claude-3-5-sonnet و deepseek-chat و grok-2).
 """
+import json
 import logging
 import os
+import re
+import time
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("CastlixLLMGateway")
@@ -43,6 +46,58 @@ CLAUDE_EFFORT = _env("CLAUDE_EFFORT", "high")
 DEFAULT_MAX_TOKENS = int(_env("LLM_MAX_TOKENS", "32000"))
 # المزودون الآخرون يرفضون عادة سقوفاً أعلى من هذا
 OPENAI_COMPAT_MAX_TOKENS = int(_env("OPENAI_COMPAT_MAX_TOKENS", "8000"))
+# DeepSeek V4 نموذج تفكير: التفكير يُحتسب من سقف المخرجات، فسقف 8000 كان يُفرغ الرد أحياناً
+PROVIDER_MAX_TOKENS: Dict[str, int] = {
+    "deepseek": int(_env("DEEPSEEK_MAX_TOKENS", "32000")),
+    "xai": int(_env("XAI_MAX_TOKENS", str(OPENAI_COMPAT_MAX_TOKENS))),
+    "together": int(_env("TOGETHER_MAX_TOKENS", str(OPENAI_COMPAT_MAX_TOKENS))),
+}
+
+# قاطع الدائرة: مزود رفض لسبب في الحساب (رصيد منتهٍ أو مفتاح غير صالح) يُتخطى 30 دقيقة،
+# بدل أن يُستدعى ويفشل في كل خطوة. السبب يظهر في تقرير التكلفة للمشرف.
+_DOWN: Dict[str, Dict[str, Any]] = {}
+DOWN_SECONDS = 30 * 60
+
+
+def _account_error(exc: Exception) -> Optional[str]:
+    msg = str(exc).lower()
+    if "credit balance" in msg or "billing" in msg or "402" in msg or "payment" in msg:
+        return "الرصيد غير كافٍ"
+    if "quota" in msg or "insufficient" in msg:
+        return "انتهت الحصة أو الرصيد"
+    if "401" in msg or "invalid x-api-key" in msg or "authentication" in msg or "invalid api key" in msg:
+        return "المفتاح غير صالح"
+    return None
+
+
+def provider_problems() -> Dict[str, str]:
+    """المزودون المعطلون حالياً لسبب في الحساب، مع السبب (لتقرير المشرف)."""
+    now = time.time()
+    return {p: d["reason"] for p, d in _DOWN.items() if d["until"] > now}
+
+
+def parse_json_loose(raw: str) -> Dict[str, Any]:
+    """يستخرج كائن JSON من رد نموذج لغوي: يتجاهل أسوار ``` والنص المحيط، ويصلح الفواصل الزائدة."""
+    t = (raw or "").strip()
+    t = re.sub(r"^```(?:json)?\s*|\s*```$", "", t, flags=re.I)
+    a, b = t.find("{"), t.rfind("}")
+    if a < 0 or b <= a:
+        raise ValueError(f"لا يوجد JSON في الرد ({len(t)} حرفاً)")
+    body = t[a:b + 1]
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError:
+        fixed = re.sub(r",\s*([}\]])", r"\1", body)
+        fixed = fixed.replace("\u201c", '"').replace("\u201d", '"')
+        return json.loads(fixed)
+
+
+def ask_json(gateway, prompt: str, system_prompt: str, tracker=None, max_tokens: Optional[int] = None) -> Dict[str, Any]:
+    """طلب JSON من أي بوابة: تستخدم generate_json إن وُجدت (مع وضع JSON والتبديل عند رد تالف)، وإلا تحلل الرد بتسامح."""
+    if hasattr(gateway, "generate_json"):
+        return gateway.generate_json(prompt=prompt, system_prompt=system_prompt, tracker=tracker, max_tokens=max_tokens)
+    return parse_json_loose(gateway.generate_with_failover(prompt=prompt, system_prompt=system_prompt,
+                                                           tracker=tracker, max_tokens=max_tokens))
 
 
 class LLMGateway:
@@ -95,18 +150,29 @@ class LLMGateway:
 
     def _call_openai_compatible(
         self, provider: str, prompt: str, system_prompt: str, model: str,
-        temperature: float, max_tokens: int, tracker,
+        temperature: float, max_tokens: int, tracker, json_mode: bool = False,
     ) -> str:
         client = self._openai_clients[provider]
+        kw: Dict[str, Any] = {}
+        if json_mode:
+            kw["response_format"] = {"type": "json_object"}
         res = client.chat.completions.create(
             model=model,
             messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}],
             temperature=temperature,
-            max_tokens=min(max_tokens, OPENAI_COMPAT_MAX_TOKENS),
+            max_tokens=min(max_tokens, PROVIDER_MAX_TOKENS.get(provider, OPENAI_COMPAT_MAX_TOKENS)),
+            **kw,
         )
         if tracker and res.usage:
             tracker.add_llm(res.usage.prompt_tokens or 0, res.usage.completion_tokens or 0)
-        return res.choices[0].message.content or ""
+        choice = res.choices[0]
+        content = choice.message.content or ""
+        if not content.strip():
+            # رد فارغ (غالباً استُهلك السقف في التفكير): يُعامل كفشل لينتقل للمزود التالي
+            raise RuntimeError(f"رد فارغ من {provider} (finish_reason={getattr(choice, 'finish_reason', '')})")
+        if getattr(choice, "finish_reason", "") == "length":
+            logger.warning("انقطع رد %s عند حد المخرجات؛ النص قد يكون ناقصاً", provider)
+        return content
 
     def _call_single(
         self,
@@ -117,6 +183,7 @@ class LLMGateway:
         temperature: float = 0.2,
         max_tokens: Optional[int] = None,
         tracker=None,
+        json_mode: bool = False,
     ) -> str:
         provider = provider.lower()
         if provider not in DEFAULT_MODELS:
@@ -128,8 +195,23 @@ class LLMGateway:
         if provider == "claude":
             content = self._call_claude(prompt, system_prompt, m, mt, tracker)
         else:
-            content = self._call_openai_compatible(provider, prompt, system_prompt, m, temperature, mt, tracker)
+            content = self._call_openai_compatible(provider, prompt, system_prompt, m, temperature, mt, tracker,
+                                                   json_mode=json_mode)
         return content.strip()
+
+    def _usable(self, p: str) -> bool:
+        d = _DOWN.get(p)
+        return self.available(p) and not (d and d["until"] > time.time())
+
+    def _mark_failure(self, p: str, e: Exception, tracker) -> None:
+        reason = _account_error(e)
+        if reason:
+            first = p not in provider_problems()
+            _DOWN[p] = {"until": time.time() + DOWN_SECONDS, "reason": reason}
+            if first:
+                logger.error("تعطيل %s مؤقتاً: %s", p, reason)
+        if reason and tracker and hasattr(tracker, "stage"):
+            tracker.stage(f"llm_{p}", f"failed: {reason} — استُخدم مزود بديل")
 
     def generate_with_failover(
         self,
@@ -144,13 +226,46 @@ class LLMGateway:
         last_error: Optional[Exception] = None
 
         for p in order:
-            if not self.available(p):
+            if not self._usable(p):
                 continue
             try:
                 logger.info("استدعاء النموذج عبر %s (%s)", p, DEFAULT_MODELS.get(p))
                 return self._call_single(p, prompt, system_prompt, tracker=tracker, max_tokens=max_tokens)
             except Exception as e:  # noqa: BLE001 — أي فشل ينقلنا للمزود التالي
                 logger.warning("تعذر الاستدعاء عبر %s (%s: %s)؛ الانتقال للمزود التالي", p, type(e).__name__, str(e)[:200])
+                self._mark_failure(p, e, tracker)
                 last_error = e
 
         raise RuntimeError(f"فشلت جميع محاولات الاتصال بالنماذج اللغوية: {last_error}")
+
+    def generate_json(
+        self,
+        prompt: str,
+        system_prompt: str,
+        tracker=None,
+        max_tokens: Optional[int] = None,
+        preferred_order: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """مثل generate_with_failover لكن يضمن JSON صالحاً: وضع JSON لدى المزودين المتوافقين مع OpenAI،
+        وتحليل متسامح، وإن جاء الرد تالفاً يُعاد الطلب مرة على المزود نفسه ثم ينتقل للتالي."""
+        order = preferred_order or DEFAULT_ORDER
+        last_error: Optional[Exception] = None
+        sys_json = system_prompt + "\n\nأعد كائن JSON واحداً صالحاً فقط، بلا أي نص قبله أو بعده وبلا أسوار ```."
+        for p in order:
+            if not self._usable(p):
+                continue
+            for attempt in range(2):
+                try:
+                    logger.info("استدعاء النموذج عبر %s (%s) [JSON]", p, DEFAULT_MODELS.get(p))
+                    raw = self._call_single(p, prompt, sys_json, tracker=tracker, max_tokens=max_tokens,
+                                            json_mode=p != "claude")
+                    return parse_json_loose(raw)
+                except (ValueError, json.JSONDecodeError) as e:
+                    logger.warning("رد %s ليس JSON صالحاً (محاولة %d): %s", p, attempt + 1, str(e)[:120])
+                    last_error = e
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("تعذر الاستدعاء عبر %s (%s: %s)؛ الانتقال للمزود التالي", p, type(e).__name__, str(e)[:200])
+                    self._mark_failure(p, e, tracker)
+                    last_error = e
+                    break
+        raise RuntimeError(f"تعذر الحصول على JSON صالح من النماذج اللغوية: {last_error}")

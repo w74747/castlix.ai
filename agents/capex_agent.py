@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import config
 from utils.country_data import GLOBAL_DOMAINS
+from utils.llm_gateway import ask_json
 
 logger = logging.getLogger("CastlixCapex")
 
@@ -342,11 +343,12 @@ class CapexEstimator:
     ) -> Optional[CapexBreakdown]:
         plan = plan or {}
         try:
-            raw = self.gateway.generate_with_failover(
+            data = ask_json(
+                self.gateway,
                 prompt=(f"المشروع: {project_idea}\nالموقع: {location}\nرأس المال المذكور: {capital_text or 'غير محدد'}\n"
                         f"نموذج العمل: {plan.get('business_model', '')}\nأرقام العميل: {known_figures or 'لا يوجد'}"),
                 system_prompt=ITEMS_PROMPT, tracker=tracker)
-            scale, items = parse_items(_parse_json(raw))
+            scale, items = parse_items(data)
         except Exception as exc:  # noqa: BLE001
             logger.error("تعذر تحديد بنود رأس المال: %s", exc)
             return None
@@ -385,10 +387,10 @@ class CapexEstimator:
             blocks.append(f"### البند {it['id']}: {it['name']} ({it['spec']}) — الكمية {it['qty']:g} {it['unit']}"
                           f"{' — مستورد' if it['imported'] else ''}\n{snips}")
         try:
-            raw = self.gateway.generate_with_failover(
+            priced = ask_json(
+                self.gateway,
                 prompt=f"المشروع: {project_idea}\nالموقع: {location}\nالحجم: {scale}\n\n" + "\n\n".join(blocks),
                 system_prompt=PRICE_PROMPT, tracker=tracker)
-            priced = _parse_json(raw)
         except Exception as exc:  # noqa: BLE001
             logger.error("تعذر تسعير بنود رأس المال: %s", exc)
             return None
