@@ -1,10 +1,13 @@
 """
 fao_data.py — بيانات المحاصيل الرسمية من FAOSTAT (منظمة الأغذية والزراعة): الإنتاج والمساحة والإنتاجية وسعر المنتج.
 
-واجهة FAOSTAT تتطلب حساباً مجانياً من بوابة المطورين:
-  FAOSTAT_USERNAME و FAOSTAT_PASSWORD (يُجلب رمز دخول صالح لساعة ويُجدد تلقائياً)،
-  أو FAOSTAT_TOKEN (رمز جاهز صالح لساعة).
-بدون حساب تُتخطى هذه الخطوة بهدوء.
+طريقتان للجلب:
+  1. الملفات المجمعة الرسمية (Bulk Download) من bulks-faostat.fao.org، مفتوحة بلا تسجيل ولا مفتاح.
+     هي الطريقة الافتراضية: يُنزَّل ملف المجال مرة واحدة (نحو 33 ميغابايت للإنتاج و11 للأسعار)
+     ويُحفظ بجوار ملف التخزين المؤقت ويُحدَّث كل 30 يوماً، ثم تُقرأ منه صفوف الدولة فقط.
+  2. واجهة FAOSTAT البرمجية، وتتطلب حساباً من بوابة المطورين (رمز Bearer):
+     FAOSTAT_USERNAME و FAOSTAT_PASSWORD، أو FAOSTAT_TOKEN. تُستخدم بدل الملفات المجمعة إن ضُبطت.
+لتعطيل FAOSTAT كلياً: FAOSTAT_BULK=0 بلا حساب.
 
 المجالات:
   * QCL: Production (طن)، Area harvested (هكتار)، Yield.
@@ -12,12 +15,15 @@ fao_data.py — بيانات المحاصيل الرسمية من FAOSTAT (من�
 """
 from __future__ import annotations
 
+import csv
 import datetime as _dt
+import io
 import logging
 import os
 import re
 import threading
 import time
+import zipfile
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -28,6 +34,11 @@ logger = logging.getLogger("CastlixFAO")
 
 BASE = "https://faostatservices.fao.org/api/v1/"
 PAGE = "https://www.fao.org/faostat/en/#data/{domain}"
+BULK = {
+    "QCL": "https://bulks-faostat.fao.org/production/Production_Crops_Livestock_E_All_Data_(Normalized).zip",
+    "PP": "https://bulks-faostat.fao.org/production/Prices_E_All_Data_(Normalized).zip",
+}
+BULK_MAX_AGE = 30 * 86400
 
 # أهم المحاصيل: الاسم (عربي/إنجليزي) ← رمز البند في FAOSTAT
 ITEMS: Dict[str, int] = {
@@ -46,8 +57,98 @@ _token: Dict[str, Any] = {"value": None, "exp": 0.0}
 _lock = threading.Lock()
 
 
-def enabled() -> bool:
+def _has_account() -> bool:
     return bool(os.getenv("FAOSTAT_TOKEN") or (os.getenv("FAOSTAT_USERNAME") and os.getenv("FAOSTAT_PASSWORD")))
+
+
+def enabled() -> bool:
+    return _has_account() or os.getenv("FAOSTAT_BULK", "1") != "0"
+
+
+def _m49(iso3: str) -> Optional[int]:
+    """رمز M49 الرسمي (FAOSTAT يستخدمه)؛ جدول Comtrade مع تصحيح استثناءاته (الهند والولايات المتحدة)."""
+    from utils.trade_data import M49
+    return {"IND": 356, "USA": 840}.get(iso3) or M49.get(iso3)
+
+
+_bulk_locks: Dict[str, threading.Lock] = {d: threading.Lock() for d in BULK}
+
+
+def _bulk_file(domain: str) -> Optional[str]:
+    """مسار ملف المجال المجمع، يُنزَّل عند غيابه أو قِدمه. يعيد None إن تعذر التنزيل ولا نسخة سابقة."""
+    from utils.data_cache import _path as cache_path
+    folder = os.path.join(os.path.dirname(cache_path()) or ".", "faostat")
+    path = os.path.join(folder, f"{domain}.zip")
+    with _bulk_locks[domain]:
+        fresh = os.path.exists(path) and time.time() - os.path.getmtime(path) < BULK_MAX_AGE
+        if fresh:
+            return path
+        tmp = path + ".part"
+        try:
+            os.makedirs(folder, exist_ok=True)
+            with requests.get(BULK[domain], stream=True, timeout=(20, 120)) as r:
+                r.raise_for_status()
+                with open(tmp, "wb") as fh:
+                    for chunk in r.iter_content(1 << 20):
+                        fh.write(chunk)
+            zipfile.ZipFile(tmp).testzip()
+            os.replace(tmp, path)
+            logger.info("FAOSTAT: نُزّل الملف المجمع %s", domain)
+            return path
+        except (requests.RequestException, OSError, zipfile.BadZipFile) as exc:
+            logger.warning("FAOSTAT: تعذر تنزيل الملف المجمع %s: %s", domain, exc)
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return path if os.path.exists(path) else None
+
+
+def _scan_bulk(path: str, m49: int, years: List[int]) -> List[Dict[str, Any]]:
+    """صفوف الدولة للسنوات المطلوبة من ملف CSV داخل الملف المضغوط (قراءة متدفقة بلا تحميل الملف كله)."""
+    needle = f'"\'{m49:03d}"'
+    wanted = {str(y) for y in years}
+    out: List[Dict[str, Any]] = []
+    with zipfile.ZipFile(path) as zf:
+        name = next(n for n in zf.namelist() if n.lower().endswith(".csv"))
+        with zf.open(name) as raw:
+            text = io.TextIOWrapper(raw, encoding="utf-8", errors="replace", newline="")
+            header = next(csv.reader([text.readline()]))
+            idx = {h: i for i, h in enumerate(header)}
+            for line in text:
+                if needle not in line:
+                    continue
+                row = next(csv.reader([line]))
+                if len(row) < len(header) or row[idx["Area Code (M49)"]].lstrip("'") != f"{m49:03d}":
+                    continue
+                if row[idx["Year"]] not in wanted:
+                    continue
+                if "Months" in idx and row[idx["Months"]] != "Annual value":
+                    continue
+                out.append({"Item Code": row[idx["Item Code"]], "Item": row[idx["Item"]],
+                            "Element": row[idx["Element"]], "Year": row[idx["Year"]],
+                            "Unit": row[idx["Unit"]], "Value": row[idx["Value"]]})
+    return out
+
+
+def _bulk_rows(domain: str, iso3: str, item: int, years: List[int]) -> List[Dict[str, Any]]:
+    m49 = _m49(iso3)
+    if not m49:
+        return []
+
+    def fetch() -> List[Dict[str, Any]]:
+        path = _bulk_file(domain)
+        if not path:
+            return []
+        try:
+            return _scan_bulk(path, m49, years)
+        except (OSError, zipfile.BadZipFile, KeyError, StopIteration, csv.Error) as exc:
+            logger.warning("FAOSTAT: تعذر قراءة الملف المجمع %s: %s", domain, exc)
+            return []
+
+    # كل صفوف الدولة في المجال تُخزَّن معاً، فالمحصول الثاني لا يحتاج قراءة الملف مرة أخرى
+    rows = data_cache.cached("faostat_bulk", [domain, iso3, years], 30 * data_cache.DAY, fetch) or []
+    return [r for r in rows if str(r.get("Item Code")) == str(item)]
 
 
 def _auth_header() -> Optional[Dict[str, str]]:
@@ -72,6 +173,8 @@ def _auth_header() -> Optional[Dict[str, str]]:
 def _rows(domain: str, iso3: str, item: int, years: List[int]) -> List[Dict[str, Any]]:
     if os.getenv("CASTLIX_OFFLINE") == "1" or not enabled():
         return []
+    if not _has_account():
+        return _bulk_rows(domain, iso3, item, years)
 
     def fetch() -> List[Dict[str, Any]]:
         headers = _auth_header()
