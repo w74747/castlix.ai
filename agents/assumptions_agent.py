@@ -270,7 +270,7 @@ def _apply_mix(out: Dict[str, Dict[str, Any]], mix: List[Dict[str, Any]], unit: 
     """يحل السعر والتكلفة المرجحان من المزيج محل قيمتي النموذج، مع الإبقاء على نسب السيناريوهات."""
     price = sum(i["share"] * i["price"] for i in mix)
     vc = sum(i["share"] * i["var_cost"] for i in mix)
-    sourced = sum(i["share"] for i in mix if i["ref"])
+    sourced = sum(i["share"] for i in mix if i["ref"] or i.get("client"))   # client = سعر أكده العميل
     conf = "High" if all(i["official"] for i in mix) else ("Medium" if sourced >= 0.6 else "Low")
     names = "، ".join(f"{i['product']} {i['share']:.0%}" for i in mix)
     for key, val, direction in (("price", price, +1), ("var_cost", vc, -1)):
@@ -347,3 +347,17 @@ def build_overrides(
     else:
         notes.append("لا توجد نتائج بحث، فبقيت الفرضيات التشغيلية افتراضية بثقة Low.")
     return overrides, notes
+
+
+def merge_client_file_overrides(old: Dict[str, Dict[str, Any]], new: Dict[str, Dict[str, Any]],
+                                findings: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """في الإصدار المحدّث: تُؤخذ من الاستخراج الجديد فقط الأرقام المأخوذة من ملفات العميل، وتبقى البقية كما كانت،
+    فلا تتغير أرقام المشروع بين إصدار وآخر إلا بما قدّمه العميل."""
+    out = dict(old or {})
+    for key, ov in (new or {}).items():
+        m = re.match(r"^\s*\[(\d{1,3})\]", str(ov.get("source") or ""))
+        if m and 1 <= int(m.group(1)) <= len(findings) and findings[int(m.group(1)) - 1].get("client"):
+            out[key] = ov
+        elif str(ov.get("source") or "").startswith("مدخل العميل"):
+            out[key] = ov
+    return out
