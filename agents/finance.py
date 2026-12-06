@@ -37,6 +37,8 @@ logger = logging.getLogger("CastlixFinanceAgent")
 FX_TO_USD = {"USD": 1.0, "OMR": 2.6008, "SAR": 1 / 3.75, "AED": 1 / 3.6725}
 
 PLACEHOLDER_SOURCE = "افتراض افتراضي للنموذج الأولي — لم يُوثَّق بعد"
+POLICY_SOURCE = "افتراض هيكلي: قرار تمويلي أو محاسبي يحدده المستثمر، وليس رقماً سوقياً — عدّله في ورقة INPUTS"
+STRUCTURAL = ("util_max", "debt_share", "tenor", "dep_life", "terminal_g", "grace")
 
 # ---------------------------------------------------------------------------
 # الهوية البصرية (Castlix)
@@ -80,7 +82,7 @@ class Assumption:
     up: float
     fmt: str                      # usd | pct | num | int
     source: str = PLACEHOLDER_SOURCE
-    confidence: str = "Low"       # High | Medium | Low
+    confidence: str = "Low"       # High | Medium | Low | Policy (افتراض هيكلي يحدده المستثمر)
     date: str = field(default_factory=lambda: _dt.date.today().isoformat())
     key_input: bool = False
 
@@ -175,6 +177,12 @@ def default_assumptions(
         Assumption("grace", "FIN-09", "فترة السماح قبل سداد أصل الدين (فوائد فقط)", "سنة", 1, 1, 1, "int"),
     ]
     by_key = {a.key: a for a in lib}
+    # افتراضات هيكلية: قرارات تمويلية أو محاسبية يحددها المستثمر، لا أرقام سوقية تُوثَّق بمصدر،
+    # فلا تُحسب «غير موثقة» ولا تدخل في نسبة التوثيق (ما لم يأتِ لها رقم من البحث أو العميل)
+    for key in STRUCTURAL:
+        if key not in overrides and key in by_key:
+            by_key[key].confidence = "Policy"
+            by_key[key].source = POLICY_SOURCE
     for key, ov in overrides.items():
         a = by_key.get(key)
         if not a:
@@ -269,7 +277,7 @@ def _sheet_assumptions(wb: Workbook, items: List[Assumption], project: str) -> N
         _put(ws, f"H{r}", a.source, F_NOTE)
         _put(ws, f"I{r}", a.confidence, F_IN, align="center")
         _put(ws, f"J{r}", a.date, F_NOTE, align="center")
-    dv2 = DataValidation(type="list", formula1='"High,Medium,Low"', allow_blank=False)
+    dv2 = DataValidation(type="list", formula1='"High,Medium,Low,Policy"', allow_blank=False)
     ws.add_data_validation(dv2)
     dv2.add(f"I{FIRST_ROW}:I{LAST_ROW}")
     ws.conditional_formatting.add(f"I{FIRST_ROW}:I{LAST_ROW}",
@@ -410,10 +418,12 @@ def _sheet_model(wb: Workbook) -> None:
         if i == 0:
             g["capex"] = f"={A('capex')}"
             g["d_close"] = f"={A('capex')}*{A('debt_share')}"
-            g["nwc"] = 0
-            g["fcf"] = f"=-{col}{R['capex']}"
+            # رأس المال العامل للسنة 1 يُموَّل في السنة 0 (قبل البيع) ضمن الاستثمار الأولي
+            g["nwc"] = f"={YEAR_COLS[1]}{R['rev']}*{A('nwc_pct')}"
+            g["dnwc"] = f"={col}{R['nwc']}"
+            g["fcf"] = f"=-{col}{R['capex']}-{col}{R['dnwc']}"
             g["tv"] = 0
-            g["eq"] = f"=-{col}{R['capex']}+{col}{R['d_close']}"
+            g["eq"] = f"=-{col}{R['capex']}-{col}{R['dnwc']}+{col}{R['d_close']}"
             g["cum"] = f"={col}{R['fcf']}"
         else:
             g["util"] = f"=MIN({A('util_max')},{A('util_y1')}+({t}-1)*{A('util_step')})"
@@ -511,11 +521,11 @@ def _sheet_summary(wb: Workbook, project: str, location: str, capital_note: str)
     ws["A1"].font = F_TITLE
     ws["A2"].value = f"المشروع: {project}  |  الموقع: {location}"
     ws["A2"].font = F_NOTE
-    total = len(ORDER)
     rng = f"Assumptions!$I${FIRST_ROW}:$I${LAST_ROW}"
+    total = f'(COUNTA({rng})-COUNTIF({rng},"Policy"))'   # الافتراضات الهيكلية لا تُعد فرضيات سوقية
     ws.merge_cells("A3:C3")
     _put(ws, "A3",
-         f'=IF(B20>0,"⚠ نموذج أولي: "&B20&" من {total} فرضية غير موثقة — لا يُستخدم للتمويل أو القرار قبل توثيقها",'
+         f'=IF(B20>0,"⚠ نموذج أولي: "&B20&" من "&{total}&" فرضية سوقية غير موثقة — لا يُستخدم للتمويل أو القرار قبل توثيقها",'
          f'"✔ جميع الفرضيات موثقة بمستوى ثقة Medium أو أعلى")',
          F_BOLD, fill=FILL_WARN, border=False)
     ws.row_dimensions[3].height = 32
@@ -546,6 +556,8 @@ def _sheet_summary(wb: Workbook, project: str, location: str, capital_note: str)
          '=IF(B20>0,"غير قابلة للحكم — توثيق ناقص",IF(NOT(ISNUMBER(B8)),"تحتاج مراجعة",'
          'IF(AND(B6>0,B8>B16,IF(ISNUMBER(B11),B11>=1.25,TRUE)),"إيجابية مبدئياً","تحتاج مراجعة")))', None, "لا تُعتمد دون مراجعة بشرية"),
         (20, "عدد الفرضيات غير الموثقة (Low)", f'=COUNTIF({rng},"Low")', NF_INT, ""),
+        (21, "إجمالي الاحتياج التمويلي (CapEx + رأس المال العامل الأولي)",
+         f"={A('capex')}+Model!C{R['nwc']}", NF_USD, "رأس المال العامل للسنة 1 يُموَّل قبل بدء البيع"),
     ]
     for r, label, formula, fmt, note in rows:
         is_link = isinstance(formula, str) and re.fullmatch(r"=(Assumptions|Checks)![\$A-Z0-9]+", formula) is not None
@@ -558,14 +570,14 @@ def _sheet_summary(wb: Workbook, project: str, location: str, capital_note: str)
 
     notes = [
         "حدود النموذج (للقارئ المتخصص):",
-        "• تدفقات سنوية؛ الإنفاق الرأسمالي كله في السنة 0؛ سداد الدين يبدأ بعد فترة السماح (FIN-09)؛ لا ترحيل خسائر ضريبية.",
+        "• تدفقات سنوية؛ الإنفاق الرأسمالي ورأس المال العامل للسنة 1 في السنة 0؛ سداد الدين يبدأ بعد فترة السماح (FIN-09)؛ لا ترحيل خسائر ضريبية.",
         "• القيمة النهائية بطريقة Gordon ولا تقل عن صفر (خيار إيقاف المشروع)، وتشكّل غالباً نسبة كبيرة من NPV — اقرأ NPV بدونها أيضاً.",
         "• ورقة Sensitivity قيم ثابتة محسوبة بنسخة بايثون مطابقة؛ لا تتحدث عند تعديل الفرضيات يدوياً.",
         "• هذا النموذج أداة تحليل أولية ولا يُعدّ دراسة جدوى ولا استشارة مالية أو قانونية أو ضريبية.",
     ]
-    for i, n in enumerate(notes, start=22):
+    for i, n in enumerate(notes, start=23):
         ws[f"A{i}"].value = n
-        ws[f"A{i}"].font = F_BOLD if i == 22 else F_NOTE
+        ws[f"A{i}"].font = F_BOLD if i == 23 else F_NOTE
     ws.column_dimensions["A"].width = 58
     ws.column_dimensions["B"].width = 24
     ws.column_dimensions["C"].width = 46
@@ -864,7 +876,8 @@ class FinancialModelingAgent:
         # الجدول السنوي لسيناريو الأساس: يُعطى للكتّاب كي لا يستنتجوا الكميات من الإيراد
         base["annual"] = [
             {"year": t, "util": s["util"][t], "volume": s["vol"][t], "price": s["price"][t], "revenue": s["rev"][t],
-             "var_cost": s["varc"][t], "fixed": s["fixed"][t], "ebitda": s["ebitda"][t], "fcf": s["fcf"][t],
+             "var_cost": s["varc"][t], "fixed": s["fixed"][t], "ebitda": s["ebitda"][t], "ni": s["ni"][t],
+             "fcf": s["fcf"][t],
              "dscr": s["dscr"][t]}
             for t in range(1, HORIZON + 1)
         ]
@@ -878,15 +891,16 @@ class FinancialModelingAgent:
             bd["drives"] = parse_capital(capital_text)[0] is None
             base["capex_breakdown"] = bd
         undocumented = sum(1 for a in items if a.confidence == "Low")
+        market_items = sum(1 for a in items if a.confidence != "Policy")
         if undocumented:
-            warnings.append(f"{undocumented} من {len(items)} فرضية غير موثقة (Low) — النتائج أولية فقط.")
+            warnings.append(f"{undocumented} من {market_items} فرضية سوقية غير موثقة (Low) — النتائج أولية فقط.")
         sens = wb._castlix_sens  # type: ignore[attr-defined]
         return FinanceResult(
             file_bytes=buf.getvalue(), 
             metrics=base, 
             scenarios=sens["scenarios"],
             undocumented=undocumented, 
-            total_assumptions=len(items), 
+            total_assumptions=market_items,
             warnings=warnings,
             capital_usd=base["capex"],
             capex_breakdown=bd,

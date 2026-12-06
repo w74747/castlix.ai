@@ -10,7 +10,7 @@ import tempfile
 import pytest
 from openpyxl import load_workbook
 
-from agents.finance import FinancialModelingAgent, ORDER, default_assumptions, params_for, parse_capital
+from agents.finance import FinancialModelingAgent, ORDER, default_assumptions, params_for, parse_capital, STRUCTURAL
 from agents.finance_core import irr, run_model
 
 RECALC = os.getenv("RECALC_CMD")
@@ -39,7 +39,8 @@ def test_irr_known_value():
 def test_defaults_honest_labels():
     items = default_assumptions(None, "x")
     assert len(items) == len(ORDER)
-    assert all(a.confidence == "Low" for a in items)  # لا ثقة مرتفعة بلا مصدر حقيقي
+    # لا ثقة مرتفعة بلا مصدر حقيقي؛ الافتراضات الهيكلية (الدين والإهلاك...) قرار للمستثمر لا رقم سوقي
+    assert all(a.confidence == ("Policy" if a.key in STRUCTURAL else "Low") for a in items)
     assert not any("Sec-Edgar" in a.source or "FMP" in a.source for a in items)  # منع المصادر الوهمية
     user = default_assumptions(1_000_000, "مدخل المستخدم")
     assert next(a for a in user if a.key == "capex").confidence == "Medium"
@@ -88,6 +89,7 @@ def test_excel_matches_python(scenario, key):
                 assert abs(xl - py) <= max(1e-6, 1e-6 * abs(py)), (scenario, k, xl, py)
         assert S["B18"].value == "ALL OK"
         assert S["B20"].value == sum(1 for a in items if a.confidence == "Low")
+        assert S["B21"].value == pytest.approx(m["total_investment"], rel=1e-6)   # CapEx + رأس المال العامل الأولي
 
 
 def test_auto_estimate_phrases():

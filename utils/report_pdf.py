@@ -51,7 +51,7 @@ ROSE, ROSE_PALE = HexColor("#B4474B"), HexColor("#FCEEEE")
 CONCL = HexColor("#8A6A2F")      # وسم «استنتاج:» (ذهبي أغمق ليُقرأ داخل المتن)
 
 VERDICT_COLORS = {"GO": (GREEN, GREEN_PALE), "CONDITIONAL": (AMBER, AMBER_PALE), "NO_GO": (ROSE, ROSE_PALE)}
-CONF_AR = {"High": "مرتفعة", "Medium": "متوسطة", "Low": "منخفضة"}
+CONF_AR = {"High": "مرتفعة", "Medium": "متوسطة", "Low": "منخفضة", "Policy": "قرار المستثمر"}
 
 FONT_DIR = Path(__file__).resolve().parent.parent / "assets" / "fonts"
 FONT, FONT_BOLD, FONT_MED = "Tajawal", "Tajawal-Bold", "Tajawal-Medium"
@@ -835,7 +835,7 @@ def _reverse_block(reverse: List[Dict[str, Any]], assumptions: List[Dict[str, An
 
 
 CHAPTER_DESC = {
-    "exec": "أهم البيانات والمؤشرات في صفحة واحدة.",
+    "exec": "التمويل المطلوب والربحية والاسترداد وما تستند إليه.",
     "overview": "تعريف المشروع ونموذج العمل والنطاق.",
     "market": "حجم السوق والمنافسون والأسعار وفرص الدخول.",
     "technical": "المتطلبات الفنية والتشغيلية والموقع.",
@@ -844,10 +844,10 @@ CHAPTER_DESC = {
     "financial": "السيناريوهات والحساسية ومؤشرات الربحية.",
     "value_chain": "المواد الخام المحلية والصناعات التحويلية الممكنة عليها.",
     "failure": "متى تنقلب المؤشرات إلى سلبية، بقيم حدية من النموذج.",
-    "risks": "أهم المخاطر واحتمالها وأثرها وخطط التخفيف.",
+    "risks": "أهم المخاطر، والبيانات غير المتاحة التي قد تغيّر النتيجة.",
     "missing": "البيانات غير المتاحة التي قد تغيّر النتيجة لو عُرفت.",
     "reco": "قراءة المؤشرات والبيانات المطلوب استكمالها.",
-    "appx": "سجل الفرضيات ومصادرها وتقرير التدقيق. مصادر كل صفحة في تذييلها.",
+    "appx": "سجل الفرضيات ومصادرها ونتيجة مطابقة الأرقام. مصادر كل صفحة في تذييلها.",
 }
 
 
@@ -968,18 +968,16 @@ def build_project_pdf(
     W = PAGE_W - 2 * MARGIN_X
 
     # الفصول المتاحة فعلاً (لا نعرض فصلاً فارغاً)
-    chapters: List[Tuple[str, str]] = [("exec", "ملخص البيانات"), ("overview", "نظرة عامة على المشروع")]
+    chapters: List[Tuple[str, str]] = [("exec", "ملخص البيانات")]
     for k in BODY_SECTIONS:
         if sections.get(k) or (k == "market" and market_summary):
             chapters.append((k, SECTIONS[k]["title"]))
     chapters.append(("financial", SECTIONS["financial"]["title"]))
     if failure:
         chapters.append(("failure", "شروط فشل المشروع"))
-    if draft is not None:
-        chapters.append(("risks", "المخاطر وخطط التخفيف"))
-    if missing:
-        chapters.append(("missing", "المعلومات الناقصة"))
-    chapters += [("reco", "قراءة المؤشرات والخطوات التالية"), ("appx", "الملاحق")]
+    if draft is not None or missing:
+        chapters.append(("risks", "المخاطر والمعلومات الناقصة"))
+    chapters.append(("appx", "الملاحق"))
 
     def build(pages: Dict[str, int]) -> bytes:
         story: List[Flowable] = [NextPageTemplate("body"), PageBreak()]
@@ -1032,12 +1030,16 @@ def build_project_pdf(
         verdict_body = [RTLText(reco["verdict"], size=16, font=FONT_BOLD, color=vcol, space_after=2, leading=24)]
         if reco.get("conditions"):
             verdict_body.append(RTLText(reco["conditions"], size=9.5, space_after=0))
+        verdict_body.append(RTLText("تُحسب آلياً بقاعدة ثابتة: صافي قيمة حالية موجب، وعائد داخلي أعلى من معدل الخصم، "
+                                    "وتغطية دين 1.2x أو أكثر، ونتيجة لا تعتمد كلياً على ما بعد السنة 5، وتوثيق نصف الفرضيات "
+                                    "على الأقل. وصف للأرقام لا توصية استثمارية.", size=8, color=MUTED, space_before=3,
+                                    space_after=0))
         story += [callout("قراءة المؤشرات", verdict_body, W, bg=vbg, accent=vcol), Spacer(1, 10)]
-        pb = metrics.get("payback")
+        total_inv = metrics.get("total_investment") or metrics.get("capex")
         story += [kpi_cards([
-            ("رأس المال (دولار)", _money(metrics.get("capex"))),
-            ("صافي القيمة الحالية (دولار)", _money(metrics.get("npv_tv"))),
-            ("معدل العائد الداخلي", _pct(metrics.get("irr_tv"))),
+            ("الاحتياج التمويلي (دولار)", _money(total_inv)),
+            ("صافي القيمة الحالية 5 سنوات", _money(metrics.get("npv_explicit"))),
+            ("العائد الداخلي 5 سنوات", _pct(metrics.get("irr_explicit"))),
             _payback_card(metrics),
         ], W), Spacer(1, 12)]
         if draft is not None and draft.executive:
@@ -1045,28 +1047,28 @@ def build_project_pdf(
         story.append(Spacer(1, 6))
         story.append(rtl_table([
             ["المؤشر", "القيمة في سيناريو الأساس"],
-            ["صافي القيمة الحالية شاملاً القيمة النهائية", _usd(metrics.get("npv_tv"))],
+            ["النفقات الرأسمالية (معدات ومبانٍ وتأسيس)", _usd(metrics.get("capex"))],
+            ["رأس المال العامل الأولي (مخزون وذمم قبل البيع)", _usd(metrics.get("initial_wc"))],
+            ["إجمالي الاحتياج التمويلي", _usd(total_inv)],
+            ["صافي القيمة الحالية شاملاً القيمة النهائية (بافتراض الاستمرار)", _usd(metrics.get("npv_tv"))],
             ["صافي القيمة الحالية خلال 5 سنوات فقط", _usd(metrics.get("npv_explicit"))],
             ["معدل العائد الداخلي شاملاً القيمة النهائية", _pct(metrics.get("irr_tv"))],
             ["معدل العائد الداخلي خلال 5 سنوات فقط", _pct(metrics.get("irr_explicit"))],
             ["حصة القيمة النهائية من صافي القيمة الحالية", _pct(metrics.get("tv_share"))],
             ["أدنى نسبة تغطية لخدمة الدين", "—" if metrics.get("min_dscr") is None
              else _neg(f"{abs(metrics['min_dscr']):.2f}x", metrics["min_dscr"])],
-            ["إيراد السنة الخامسة", _usd(metrics.get("revenue_y5"))],
+            ["هامش EBITDA في السنة 3", _pct(metrics.get("ebitda_margin_y3"))],
+            ["استغلال الطاقة اللازم لتعادل EBITDA", _pct(metrics.get("break_even_util"))],
         ], [2.2, 1.4], W, first_bold=True))
 
-        # ---- 02 نظرة عامة ----
-        chapter("overview", "نظرة عامة على المشروع")
-        story.append(RTLText(project, size=10.5, space_after=10))
-        story.append(rtl_table([
-            ["البند", "الوصف"],
-            ["المشروع", meta["short"]], ["الموقع", meta["location"]], ["رأس المال المقترح", meta["capital"]],
-            ["القطاع", plan.get("sector") or "—"], ["نموذج العمل", plan.get("business_model") or "—"],
-        ], [1, 3], W, first_bold=True))
-        if notes:
-            story += [Spacer(1, 12), callout("ملاحظات على البيانات المستخدمة",
-                                             [RTLText(n, size=9.5, bullet="•", space_after=2) for n in notes],
-                                             W, bg=AMBER_PALE, accent=AMBER)]
+        # ---- تعريف المشروع (جدول مختصر ضمن الملخص، بلا صفحة مستقلة) ----
+        story += [Spacer(1, 10), CondPageBreak(110),
+                  RTLText("تعريف المشروع", size=12.5, font=FONT_BOLD, color=HEAD, space_after=4),
+                  rtl_table([
+                      ["البند", "الوصف"],
+                      ["الموقع", meta["location"]], ["رأس المال المذكور", meta["capital"]],
+                      ["القطاع", plan.get("sector") or "—"], ["نموذج العمل", plan.get("business_model") or "—"],
+                  ], [1, 3], W, first_bold=True, size=9)]
 
         # ---- الفصول المتخصصة ----
         for k in BODY_SECTIONS:
@@ -1097,8 +1099,6 @@ def build_project_pdf(
                 TornadoChart(tornado, metrics.get("npv_tv") or 0.0),
             ]))
             story.append(Spacer(1, 12))
-        if reverse:
-            story += _reverse_block(reverse, assumptions, W)
         annual = metrics.get("annual") or []
         if annual:
             u = metrics.get("units") or {}
@@ -1110,7 +1110,8 @@ def build_project_pdf(
             for lab, key, f in (("الاستغلال", "util", lambda v: f"{v:.0%}"), ("الكمية", "volume", _money),
                                 ("السعر", "price", lambda v: f"{v:,.2f}"), ("الإيراد", "revenue", _money),
                                 ("التكلفة المتغيرة", "var_cost", _money), ("المصروفات الثابتة", "fixed", _money),
-                                ("EBITDA", "ebitda", _money), ("التدفق النقدي الحر", "fcf", _money),
+                                ("EBITDA", "ebitda", _money), ("صافي الربح", "ni", _money),
+                                ("التدفق النقدي الحر", "fcf", _money),
                                 ("تغطية خدمة الدين", "dscr", lambda v: "—" if v is None else _neg(f"{abs(v):.2f}x", v))):
                 rows.append([lab] + [f(r.get(key)) if r.get(key) is not None or key == "dscr" else "—" for r in annual])
             story += [rtl_table(rows, [1.6] + [1] * len(annual), W, size=8.5, first_bold=True), Spacer(1, 6)]
@@ -1137,7 +1138,7 @@ def build_project_pdf(
             sev_ar = {"high": "قريب", "medium": "متوسط", "low": "بعيد"}
             sev_col = {"high": ROSE, "medium": AMBER, "low": MUTED}
             rows = [["#", "الشرط", "القرب من الحد"]]
-            for i, c in enumerate(failure, 1):
+            for i, c in enumerate(failure[:6], 1):
                 sv = c.get("severity", "medium")
                 rows.append([str(i), clean(c.get("text", "")),
                              RTLText(sev_ar.get(sv, sv), size=8.5, font=FONT_BOLD, color=sev_col.get(sv, INK),
@@ -1150,19 +1151,20 @@ def build_project_pdf(
 
         # ---- المخاطر ----
         if "risks" in num:
-            chapter("risks", "المخاطر وخطط التخفيف")
-            if draft.risks:
+            chapter("risks", "المخاطر والمعلومات الناقصة")
+            if draft is not None and draft.risks:
                 story.append(rtl_table([["الخطر", "الفئة", "الاحتمال", "الأثر", "التخفيف"]] + [
                     [r.get("risk", "") + ("  " + " ".join(f"[{x}]" for x in r.get("refs", [])) if r.get("refs") else ""),
                      r.get("category", ""), r.get("likelihood", ""), r.get("impact", ""), r.get("mitigation", "")]
                     for r in draft.risks], [3, 1, 0.9, 0.9, 3.2], W, size=8.5))
-            else:
+            elif draft is not None:
                 story.append(RTLText("تعذّر إعداد مصفوفة المخاطر آلياً؛ تتطلب إعداداً يدوياً.", color=MUTED))
 
-        # ---- المعلومات الناقصة ----
-        if "missing" in num:
-            chapter("missing", "المعلومات الناقصة",
-                    "بيانات لم تتوفر في المصادر المتاحة، ولو عُرفت قد تغيّر النتيجة. مرتبة من الأكثر أثراً.")
+        # ---- المعلومات الناقصة (في فصل المخاطر نفسه) ----
+        if missing and "risks" in num:
+            story += [Spacer(1, 12), CondPageBreak(120),
+                      RTLText("المعلومات الناقصة التي قد تغيّر النتيجة", size=12.5, font=FONT_BOLD, color=HEAD, space_after=2),
+                      RTLText("بيانات لم تتوفر في المصادر المتاحة، مرتبة من الأكثر أثراً.", size=9, color=MUTED, space_after=6)]
             imp_col = {"مرتفع": ROSE, "متوسط": AMBER, "منخفض": MUTED}
             rows = [["المعلومة الناقصة", "الأثر المحتمل", "لماذا قد تغيّر النتيجة", "كيف تُستكمل"]]
             for it in missing:
@@ -1175,28 +1177,6 @@ def build_project_pdf(
             story.append(RTLText("أرسل أي معلومة من هذه في المحادثة أو ارفع ملفاً بها لتُعتمد في الإصدار التالي من الملف.",
                                  size=9.5, color=MUTED))
 
-        # ---- قراءة المؤشرات ----
-        chapter("reco", "قراءة المؤشرات والخطوات التالية")
-        story.append(callout("قراءة المؤشرات", [RTLText(reco["verdict"], size=15, font=FONT_BOLD, color=vcol,
-                                                        space_after=0, leading=22)], W, bg=vbg, accent=vcol))
-        story.append(Spacer(1, 8))
-        story.append(RTLText("تُحسب هذه القراءة آلياً بقاعدة ثابتة على المؤشرات المالية: صافي قيمة حالية موجب، وعائد داخلي "
-                             "أعلى من معدل الخصم، وتغطية خدمة دين 1.2x أو أكثر، وتوثيق نصف الفرضيات على الأقل بمصادر. "
-                             "وهي وصف للأرقام وليست توصية استثمارية.",
-                             size=10, color=MUTED))
-        gaps = [a for a in assumptions if a.get("confidence") in ("Low", "Medium") and a.get("key") in DATA_GAPS]
-        if gaps:
-            story.append(RTLText("البيانات المطلوب جمعها ميدانياً", size=12.5, font=FONT_BOLD, color=HEAD,
-                                 space_before=8, space_after=2))
-            story.append(RTLText("أهم الأرقام التي بُنيت على تقدير أو مصدر غير رسمي، وما يلزم لتأكيدها. "
-                                 "أرسل أي رقم مؤكد في المحادثة ليُعتمد بثقة مرتفعة في الإصدار التالي.",
-                                 size=9.5, color=MUTED, space_after=6))
-            gaps.sort(key=lambda a: (a.get("confidence") != "Low", list(DATA_GAPS).index(a["key"])))
-            story.append(rtl_table([["البيان", "القيمة الحالية", "الثقة", "ما يلزم جمعه", "من أين"]] + [
-                [a["label"], _val(a, "base") + (f" {a['unit']}" if a.get("unit") and "USD" not in a["unit"] and a["unit"] != "%" else ""),
-                 CONF_AR.get(a["confidence"], a["confidence"]), DATA_GAPS[a["key"]][0], DATA_GAPS[a["key"]][1]]
-                for a in gaps], [2, 1.2, 1.0, 2.6, 2.2], W, size=8.5))
-
         # ---- الملاحق ----
         chapter("appx", "الملاحق")
         story.append(RTLText("ملحق أ: سجل الفرضيات ومصادرها", size=12.5, font=FONT_BOLD, color=HEAD, space_after=4))
@@ -1205,34 +1185,27 @@ def build_project_pdf(
                 [a["id"], a["label"], a["unit"], _val(a, "base"), _val(a, "down"), _val(a, "up"),
                  CONF_AR.get(a["confidence"], a["confidence"]), a["source"]] for a in assumptions
             ], [0.95, 2, 0.9, 0.9, 0.9, 0.9, 0.8, 2.1], W, size=7.5))
+        market_a = [a for a in assumptions if a.get("confidence") != "Policy"]
+        documented = sum(1 for a in market_a if a.get("confidence") != "Low")
+        official = sum(1 for f in findings if f.get("official"))
+        story.append(RTLText(f"الفرضيات السوقية الموثقة بمصدر: {documented} من {len(market_a)} "
+                             "(الافتراضات الهيكلية مثل نسبة الدين ومدته قرار للمستثمر لا تُحسب). "
+                             f"المصادر الرسمية: {official} من {len(findings)}.", size=9, color=MUTED, space_before=4))
         refs = source_plan(plan.get("sector_keys_resolved") or classify(project, plan))["refs"]
-        if refs:
-            story += [Spacer(1, 14), CondPageBreak(80),
-                      RTLText("ملحق: المصادر المرجعية لقطاع المشروع", size=12.5, font=FONT_BOLD, color=HEAD, space_after=2),
-                      RTLText("اختيرت حسب نشاط المشروع. ما ظهر منها في الإحالات جُلب آلياً، والبقية مراجع للتحقق اليدوي.",
-                              size=9, color=MUTED, space_after=5)]
-            story.append(rtl_table([["المصدر", "ما يقدمه", "الرابط"]] + [[n, w, u] for n, u, w in refs],
-                                   [1.8, 2.4, 2.6], W, size=8))
+        if refs:   # المصادر المرجعية لقطاع المشروع: جدول مضغوط بلا روابط
+            story += [Spacer(1, 8), CondPageBreak(60),
+                      RTLText("مراجع قطاع المشروع للتحقق اليدوي", size=10.5, font=FONT_BOLD, color=HEAD, space_after=3),
+                      rtl_table([["المصدر", "ما يقدمه"]] + [[n, w] for n, _u, w in refs], [1.6, 3], W, size=7.5)]
         stale = [f for f in findings if f.get("stale")]
         if stale:
-            story += [Spacer(1, 10), callout("تنبيه قِدم البيانات", [RTLText(
+            story += [Spacer(1, 8), callout("تنبيه قِدم البيانات", [RTLText(
                 f"{len(stale)} من مصادر الملف بياناتها أقدم من سنتين، ووُسمت بعبارة «بيانات قديمة» في التذييلات: "
                 + "، ".join(f"[{i}] ({f.get('data_year')})" for i, f in enumerate(findings, 1) if f.get("stale"))
                 + ". يُنصح بتحديثها من المصدر قبل الاعتماد عليها.", size=9.5, space_after=0)], W, bg=AMBER_PALE, accent=AMBER)]
-        story += [Spacer(1, 14), CondPageBreak(80),
-                  RTLText("ملحق ب: تقرير التدقيق والجودة", size=12.5, font=FONT_BOLD, color=HEAD, space_after=4)]
-        documented = sum(1 for a in assumptions if a.get("confidence") != "Low")
-        official = sum(1 for f in findings if f.get("official"))
-        story.append(kpi_cards([("فرضيات موثقة بمصدر", f"{documented} / {len(assumptions)}"),
-                                ("مصادر رسمية", f"{official} / {len(findings)}"),
-                                ("ملاحظات المدقق", str(len(getattr(draft, "qa_notes", []) or [])))], W))
-        story.append(Spacer(1, 8))
-        for n in (getattr(draft, "qa_notes", None) or ["لم يسجل المدقق ملاحظات جوهرية."]):
-            story.append(RTLText(n, size=9.5, bullet="•", space_after=3))
+        # مطابقة الأرقام بمصادرها: تُعرض فقط الأرقام التي تحتاج انتباه القارئ (غير مدعومة أو تقدير أو لم يُتحقق منها)
         if verification and verification.get("rows"):
             from agents.verifier import STATUS_AR
-            story += [Spacer(1, 10), RTLText("مطابقة الأرقام بمصادرها", size=11, font=FONT_BOLD, color=HEAD, space_after=3),
-                      RTLText(verification.get("summary", ""), size=9, color=MUTED, space_after=5)]
+            flagged = [r for r in verification["rows"] if r.get("status") in ("unsupported", "estimate", "unchecked")]
 
             def _fmt(v: Any) -> str:
                 try:
@@ -1241,11 +1214,23 @@ def build_project_pdf(
                     return str(v)
                 return _pct(v) if 0 < abs(v) < 1.5 and v != int(v) else f"{v:,.0f}"
 
-            rows = [["الفرضية", "القيمة", "نتيجة التدقيق", "الإحالة", "ملاحظة"]]
-            for r in verification["rows"]:
-                rows.append([r["label"], _fmt(r["value"]), STATUS_AR.get(r["status"], r["status"]),
-                             f"[{r['ref']}]" if r.get("ref") else "—", r.get("note") or "—"])
-            story.append(rtl_table(rows, [1.8, 1.0, 1.4, 0.8, 2.5], W, size=8))
+            story += [Spacer(1, 12), CondPageBreak(80),
+                      RTLText("ملحق ب: أرقام تحتاج انتباهاً عند المطابقة بمصادرها", size=12.5, font=FONT_BOLD,
+                              color=HEAD, space_after=2),
+                      RTLText(verification.get("summary", ""), size=9, color=MUTED, space_after=5)]
+            if flagged:
+                rows = [["الفرضية", "القيمة", "نتيجة التدقيق", "الإحالة", "ملاحظة"]]
+                for r in flagged:
+                    rows.append([r["label"], _fmt(r["value"]), STATUS_AR.get(r["status"], r["status"]),
+                                 f"[{r['ref']}]" if r.get("ref") else "—", r.get("note") or "—"])
+                story.append(rtl_table(rows, [1.8, 1.0, 1.4, 0.8, 2.5], W, size=8))
+            else:
+                story.append(RTLText("كل الأرقام المنسوبة إلى مصادر طابقت مصادرها.", size=9.5))
+        if notes:
+            story += [Spacer(1, 12), CondPageBreak(80),
+                      RTLText("ملحق ج: ملاحظات على البيانات المستخدمة", size=12.5, font=FONT_BOLD, color=HEAD,
+                              space_after=4)]
+            story += [RTLText(n, size=8.5, bullet="•", space_after=2) for n in notes]
 
         buf = io.BytesIO()
         _Doc(buf, meta).build(story)
