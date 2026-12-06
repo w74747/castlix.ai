@@ -29,7 +29,7 @@ STATUS_AR = {
     "matched": "مطابق للمصدر", "derived": "مشتق من المصدر", "unsupported": "غير مدعوم بالمصدر",
     "official": "من مصدر رسمي مباشر", "client": "مقدّم من العميل", "estimate": "تقدير بلا مصدر",
     "unchecked": "لم يُتحقق منه", "breakdown": "مجموع بنود مسعّرة (كل بند مدقق)",
-    "mix": "مرجح من مزيج منتجات",
+    "mix": "مرجح من مزيج منتجات", "raw": "مبني من ثمن المادة الخام",
 }
 _OFFICIAL_HINTS = ("البنك الدولي", "worldbank", "صندوق النقد", "imf.org", "Damodaran", "pwc.com")
 _REF = re.compile(r"^\s*\[(\d{1,3})\]")
@@ -109,6 +109,8 @@ def _classify(key: str, ov: Dict[str, Any], findings: List[Dict[str, Any]]) -> T
         return "breakdown", None
     if src.startswith("مزيج منتجات"):
         return "mix", None
+    if src.startswith("تكلفة مبنية من ثمن المادة الخام"):
+        return "raw", None
     if any(h in src for h in _OFFICIAL_HINTS):
         return "official", None
     if "تقدير" in src or not src:
@@ -150,6 +152,19 @@ def verify_overrides(
         if status == "pending":
             pending.append(row)
 
+    # سعر المادة الخام الذي بُنيت عليه التكلفة المتغيرة: يُطابق بمقتطفه كبقية الفرضيات
+    raw = (overrides.get("var_cost") or {}).get("raw") or {}
+    if raw.get("ref"):
+        key = "raw:price"
+        overrides[key] = {"base": raw["price"], "source": f"[{raw['ref']}] {raw.get('rationale', '')}",
+                          "unit": "USD", "_mix": True}
+        status, n = _classify(key, overrides[key], findings)
+        row = {"id": key, "label": f"سعر المادة الخام «{raw.get('name', '')}»", "value": raw["price"], "ref": n,
+               "status": status, "note": ""}
+        report.rows.append(row)
+        if status == "pending":
+            pending.append(row)
+
     if pending:
         verdicts = _ask_llm(pending, overrides, findings, tracker, gateway)
         for row in pending:
@@ -163,8 +178,16 @@ def verify_overrides(
     out = {k: dict(v) if isinstance(v, dict) else v for k, v in overrides.items()
            if not (isinstance(v, dict) and v.get("_mix"))}
     for row in report.rows:
-        if row["status"] == "unsupported" and row["id"].startswith("mix:"):
+        if row["status"] == "unsupported" and row["id"].startswith(("mix:", "raw:")):
             notes.append(f"التدقيق: {row['label']} لا يدعمه المقتطف [{row['ref']}]؛ راجعه قبل الاعتماد.")
+            # سعر منتج رئيسي في المزيج (20% أو أكثر من الكمية) بلا دعم من مصدره: ثقة السعر المرجح منخفضة
+            if row["id"].startswith("mix:") and "price" in out:
+                mix = (out["price"].get("mix") or [])
+                i = int(row["id"].split(":")[1])
+                if i < len(mix) and mix[i].get("share", 0) >= 0.2 and out["price"].get("confidence") != "Low":
+                    out["price"]["confidence"] = "Low"
+                    out["price"]["source"] = f"{out['price'].get('source', '')} | ⚠ التدقيق: {row['label']} لا يدعمه مصدره"
+                    notes.append("التدقيق: خُفضت ثقة سعر البيع المرجح إلى منخفضة لأن سعر منتج رئيسي فيه غير مدعوم بمصدره.")
             continue
         if row["status"] == "unsupported":
             ov = out[row["id"]]

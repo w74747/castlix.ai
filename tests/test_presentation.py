@@ -27,7 +27,7 @@ def test_deck_with_team_draft():
                       tornado=fin.tornado, findings=[{"url": "https://ncsi.gov.om/a", "title": "NCSI", "official": True}],
                       failure=fin.failure, assumptions=fin.assumptions, reverse=fin.reverse, editable=True)
     prs, text = _texts(deck.pptx)
-    assert len(prs.slides) == deck.slides >= 10
+    assert len(prs.slides) == deck.slides >= 9
     assert len(PdfReader(io.BytesIO(deck.pdf)).pages) == deck.slides       # الصيغتان من المحتوى نفسه
     assert "منصة ربط المتاجر" in text and "مجدٍ بشروط" in text
     assert "ncsi.gov.om" in text                                             # المصادر المستشهد بها

@@ -130,29 +130,23 @@ def build_slides(
         "kind": "verdict", "kicker": "الخلاصة", "title": "ماذا تقول المؤشرات",
         "verdict": clean(reco.get("verdict", "")), "code": reco.get("code", "CONDITIONAL"),
         "text": clean(reco.get("conditions") or ""),
-        "kpis": [("رأس المال", _num(m.get("capex"))), ("صافي القيمة الحالية", _num(m.get("npv_tv"))),
-                 ("العائد الداخلي للمشروع", _pct(m.get("irr_tv"))), ("فترة الاسترداد", payback_text(m).split(" (")[0])],
+        "kpis": [("الاحتياج التمويلي", _num(m.get("total_investment") or m.get("capex"))),
+                 ("صافي القيمة الحالية 5 سنوات", _num(m.get("npv_explicit"))),
+                 ("العائد الداخلي 5 سنوات", _pct(m.get("irr_explicit"))), ("فترة الاسترداد", payback_text(m).split(" (")[0])],
     })
     exec_pts = points(getattr(draft, "executive", "") if draft else "", 5) or points(market_summary, 4)
     if exec_pts:
         S.append({"kind": "points", "kicker": "الملخص", "title": "أبرز ما تكشفه البيانات", "points": exec_pts})
-    overview = [f"**المشروع:** {_trim(clean(project), 220)}", f"**الموقع:** {meta['location']}",
-                f"**رأس المال المذكور:** {meta['capital']}"]
-    if meta["sector"]:
-        overview.append(f"**القطاع:** {meta['sector']}")
-    S.append({"kind": "points", "kicker": "نظرة عامة", "title": "فكرة المشروع ونطاقه", "points": overview,
-              "plain_bullets": True})
     for key, kicker, title in (("market", "السوق", "السوق والطلب والمنافسة"),
-                               ("technical", "التشغيل", "البيانات الفنية والتشغيلية"),
-                               ("legal", "الإطار التنظيمي", "التراخيص والمتطلبات النظامية")):
+                               ("technical", "التشغيل", "البيانات الفنية والتشغيلية")):
         pts = points(sections.get(key, "") or (market_summary if key == "market" and not draft else ""), 5)
         if pts:
             S.append({"kind": "points", "kicker": kicker, "title": title, "points": pts})
 
     rows = [["المؤشر"] + [ar for _, ar in SCEN_AR]]
-    for lab, key, f in (("صافي القيمة الحالية (شاملاً القيمة النهائية)", "npv_tv", _num),
-                        ("صافي القيمة الحالية (5 سنوات فقط)", "npv_explicit", _num),
-                        ("العائد الداخلي للمشروع", "irr_tv", _pct),
+    for lab, key, f in (("صافي القيمة الحالية (5 سنوات فقط)", "npv_explicit", _num),
+                        ("صافي القيمة الحالية (بافتراض الاستمرار)", "npv_tv", _num),
+                        ("العائد الداخلي (بافتراض الاستمرار)", "irr_tv", _pct),
                         ("العائد على حقوق الملكية", "irr_equity", _pct),
                         ("أدنى تغطية لخدمة الدين", "min_dscr", lambda v: "—" if v is None else f"({abs(v):.2f}x)" if v < 0 else f"{v:.2f}x")):
         rows.append([lab] + [f((scenarios.get(en) or (m if en == "Base" else {})).get(key)) for en, _ in SCEN_AR])
@@ -693,7 +687,8 @@ def _pptx_from_pdf(pdf: bytes, meta: Dict[str, str], slides: List[Dict[str, Any]
         for i, sd in enumerate(slides):
             img = doc[i].render(scale=scale).to_pil()
             buf = io.BytesIO()
-            img.save(buf, format="PNG", optimize=True)
+            # لوحة 256 لوناً: الشرائح ألوانها قليلة، فيبقى النص حاداً ويصغر الملف إلى نحو الربع
+            img.convert("RGB").quantize(colors=256, method=2).save(buf, format="PNG", optimize=True)
             buf.seek(0)
             sl = prs.slides.add_slide(prs.slide_layouts[6])
             sl.shapes.add_picture(buf, 0, 0, prs.slide_width, prs.slide_height)

@@ -81,8 +81,13 @@ def run_model(p: Params) -> Dict:
     debt0 = p.capex * p.debt_share
     d_close[0] = debt0
     capex[0] = p.capex
-    fcf[0] = -p.capex
-    eq[0] = -p.capex + debt0
+    # رأس المال العامل للسنة الأولى (مخزون الخام والذمم) يُموَّل قبل بدء البيع، فهو جزء من الاستثمار الأولي:
+    # يظهر في السنة 0 ضمن الاحتياج التمويلي، فلا تنهار تغطية خدمة الدين في السنة 1 بسببه.
+    rev1 = p.capacity * min(p.util_max, p.util_y1) * p.price
+    nwc[0] = rev1 * p.nwc_pct
+    dnwc[0] = nwc[0]
+    fcf[0] = -p.capex - dnwc[0]
+    eq[0] = -p.capex - dnwc[0] + debt0
 
     for t in range(1, n + 1):
         util[t] = min(p.util_max, p.util_y1 + (t - 1) * p.util_step)
@@ -171,6 +176,8 @@ def run_model(p: Params) -> Dict:
             "revenue_y5": rev[5],
             "ebitda_y5": ebitda[5],
             "capex": p.capex,
+            "initial_wc": nwc[0],
+            "total_investment": p.capex + nwc[0],   # الاحتياج التمويلي: النفقات الرأسمالية + رأس المال العامل الأولي
             "break_even_util": be_util,
         },
     }
@@ -377,6 +384,20 @@ def failure_conditions(p: Params, scenarios: Optional[Dict[str, Dict[str, Any]]]
         out.append({"key": "base", "severity": "high",
                     "text": f"صافي القيمة الحالية سالب بالفرضيات الحالية نفسها: {_money_neg(npv0)}. "
                             "المشروع لا يغطي تكلفة رأس المال ما لم تتحسن فرضياته."})
+        # ما الذي يلزم كي يبلغ المشروع التعادل؟ التحسن اللازم في كل افتراض وحده (مع ثبات البقية)
+        for r in reverse_sensitivity(p):
+            c = r.get("npv_zero")
+            if c is None:
+                continue
+            kind, key = r["kind"], r["key"]
+            unit = "دولار" if key in ("fixed", "capex") else units.get(
+                {"price": "price", "volume": "capacity", "var_cost": "var_cost"}.get(key, ""), "")
+            mag = f"{abs(c) * 100:.1f} نقطة مئوية" if kind == "pts" else f"{abs(c):.0%}"
+            name = r["label"] + (" في السنة الأولى" if key == "volume" else "")
+            out.append({"key": f"needs_{key}", "severity": "high" if abs(c) > 0.25 else "medium",
+                        "text": f"لا يبلغ صافي القيمة الحالية الصفر إلا إذا {'ارتفع' if c > 0 else 'انخفض'} {name} إلى "
+                                f"{_fmt_threshold(r['npv_zero_value'], kind, unit)} ({'ارتفاع' if c > 0 else 'انخفاض'} "
+                                f"{mag} عن الأساس) مع ثبات بقية الافتراضات."})
     else:
         rows = []
         for key, label, kind in REVERSE_VARS:

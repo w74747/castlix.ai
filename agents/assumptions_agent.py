@@ -55,10 +55,19 @@ SYSTEM_PROMPT = """أنت محلل مالي أول تعدّ فرضيات جدو�
    طلبها العميل أو تناسب المشروع)، فأضف product_mix من 2 إلى 5 منتجات: لكل منتج حصته من كمية المبيعات (share، مجموعها 1)
    وسعره وتكلفته المتغيرة للطن أو للوحدة نفسها، مع source_ref و rationale (مثل: كيلو لحم مجفف يحتاج نحو 2.5 كيلو لحم طازج).
    السعر والتكلفة المرجحان للنموذج يُحسبان آلياً من المزيج، فاجعل price و var_cost متسقين معه تقريباً.
-11. أجب بـ JSON فقط بهذا الشكل دون أي نص آخر:
+11. المادة الخام (للمشاريع التي تحوّل مادة خام إلى منتج: زراعية أو حيوانية أو معدنية): أضف raw_material:
+   price = سعر شراء طن المادة الخام في بلد المشروع بالدولار، من مصدر رسمي إن وُجد (سعر المنتج في FAOSTAT أو سعر وحدة
+   صادرات البلد في Comtrade). إن تعدد المصدران فخذ الأعلى، لأن المشروع ينافس المصدّرين على الشراء.
+   input_per_unit = كمية المادة الخام (بوحدتها) اللازمة لإنتاج وحدة واحدة من وحدة النموذج، مرجحة على مزيج المنتجات
+   (مثال: 10 أطنان بذور تعطي 8.9 أطنان من كل المنتجات معاً ← 1.12)، واشرح الموازنة المادية في rationale.
+   other_var_cost = بقية التكلفة المتغيرة لوحدة النموذج (الطاقة والتعبئة والنقل الداخلي ونقل التصدير والفحوص) مع مصدرها إن وُجد.
+   التكلفة المتغيرة في النموذج لا تقل آلياً عن price × input_per_unit + other_var_cost، فلا تجعل var_cost أقل من ذلك.
+12. أجب بـ JSON فقط بهذا الشكل دون أي نص آخر:
 {
   "unit": "اسم الوحدة",
   "product_mix": [{"product": "اسم المنتج", "share": 0.6, "price": 0, "var_cost": 0, "source_ref": null, "rationale": ""}],
+  "raw_material": {"name": "اسم المادة الخام", "price": 0, "source_ref": null, "input_per_unit": 0,
+                   "other_var_cost": 0, "other_source_ref": null, "rationale": ""},
   "assumptions": {
     "price":        {"base": 0, "down": 0, "up": 0, "source_ref": null, "rationale": ""},
     "var_cost":     {...}, "capacity": {...}, "util_y1": {...}, "util_step": {...},
@@ -66,7 +75,7 @@ SYSTEM_PROMPT = """أنت محلل مالي أول تعدّ فرضيات جدو�
   }
 }
 النسب المئوية تُكتب كسور عشرية (0.55 وليس 55). احذف أي مفتاح لا تستطيع تقديره بمنطق سليم.
-اجعل product_mix قائمة فارغة إن كان للمشروع منتج واحد."""
+اجعل product_mix قائمة فارغة إن كان للمشروع منتج واحد، واحذف raw_material إن لم يكن للمشروع مادة خام رئيسية (الخدمات مثلاً)."""
 
 
 def _parse_json(raw: str) -> Dict[str, Any]:
@@ -148,8 +157,19 @@ def validate_assumptions(
     if mix:
         _apply_mix(out, mix, unit)
 
+    # المادة الخام: التكلفة المتغيرة لا تقل عن ثمن المادة الخام اللازمة للوحدة + بقية التكاليف المتغيرة
+    raw, raw_warn = parse_raw_material(data.get("raw_material"), findings)
+    warnings += raw_warn
+    if raw:
+        warnings += _apply_raw_floor(out, raw, unit)
+
     # فحوص الاتساق بين الفرضيات
-    if "price" in out and "var_cost" in out and out["var_cost"]["base"] >= out["price"]["base"]:
+    if "price" in out and "var_cost" in out and out["var_cost"].get("raw") \
+            and out["var_cost"]["base"] >= out["price"]["base"]:
+        # التكلفة مبنية من ثمن المادة الخام الموثق: نُبقيها ولو تجاوزت السعر، فهذه نتيجة لا خطأ
+        warnings.append(f"تنبيه جوهري: التكلفة المتغيرة ({out['var_cost']['base']:,.0f}) لا تقل عن سعر البيع "
+                        f"({out['price']['base']:,.0f}) بعد احتساب ثمن المادة الخام: المشروع خاسر بالأسعار الحالية.")
+    elif "price" in out and "var_cost" in out and out["var_cost"]["base"] >= out["price"]["base"]:
         warnings.append("التكلفة المتغيرة ≥ سعر البيع في المخرجات؛ رُفض الاثنان وبقيت القيم الافتراضية.")
         out.pop("price"), out.pop("var_cost")
     if "price" in out and "capacity" in out:
@@ -193,6 +213,57 @@ def parse_product_mix(raw: Any, findings: List[Dict[str, Any]]) -> Tuple[List[Di
     for i in items:
         i["share"] = i["share"] / total
     return items, warns
+
+
+def parse_raw_material(raw: Any, findings: List[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """ينقّي كتلة المادة الخام: سعر موجب وكمية لكل وحدة بين 0 و1000، وبقية التكاليف غير سالبة."""
+    if not isinstance(raw, dict):
+        return None, []
+    price, qty = _num(raw.get("price")), _num(raw.get("input_per_unit"))
+    other = _num(raw.get("other_var_cost")) or 0.0
+    if not price or price <= 0 or not qty or not (0 < qty <= 1000) or other < 0:
+        return None, (["المادة الخام: السعر أو الكمية لكل وحدة غير صالحين، فلم تُفحص التكلفة المتغيرة مقابل ثمنها."]
+                      if raw.get("price") or raw.get("input_per_unit") else [])
+
+    def _ref(v: Any) -> Optional[int]:
+        n = int(v) if isinstance(v, (int, float)) or (isinstance(v, str) and v.isdigit()) else None
+        return n if n is not None and 1 <= n <= len(findings) else None
+
+    ref, oref = _ref(raw.get("source_ref")), _ref(raw.get("other_source_ref"))
+    return {"name": str(raw.get("name") or "المادة الخام").strip()[:60], "price": price, "qty": qty,
+            "other": other, "ref": ref, "other_ref": oref,
+            "official": bool(ref and findings[ref - 1].get("official")),
+            "rationale": str(raw.get("rationale") or "").strip()[:300]}, []
+
+
+def _apply_raw_floor(out: Dict[str, Dict[str, Any]], raw: Dict[str, Any], unit: str) -> List[str]:
+    """يرفع التكلفة المتغيرة (ومنتجات المزيج بالنسبة نفسها) إلى ثمن المادة الخام + بقية التكاليف إن كانت أقل منه.
+    سيناريوهات المتشائم والمتفائل تُرفع بالنسبة نفسها، فيبقى الفرق بينها كما قدّره المحلل."""
+    raw_cost = raw["price"] * raw["qty"]
+    floor = raw_cost + raw["other"]
+    refs = (f"[{raw['ref']}]" if raw["ref"] else "") + (f"[{raw['other_ref']}]" if raw["other_ref"] else "")
+    basis = (f"ثمن {raw['name']} {raw['price']:,.0f} دولار للوحدة × {raw['qty']:,.2f} لكل {unit} = {raw_cost:,.0f}، "
+             f"وبقية التكاليف المتغيرة {raw['other']:,.0f}")
+    vc = out.get("var_cost")
+    raw_info = {**raw, "raw_cost": raw_cost, "floor": floor}
+    if not vc:
+        out["var_cost"] = {"base": floor, "down": floor * 1.1, "up": floor * 0.95, "unit": f"USD/{unit}", "raw": raw_info,
+                           "confidence": "High" if raw["official"] and raw["other"] == 0 else ("Medium" if raw["ref"] else "Low"),
+                           "source": f"تكلفة مبنية من ثمن المادة الخام: {basis} {refs}".strip()}
+        return [f"التكلفة المتغيرة بُنيت من ثمن المادة الخام: {floor:,.0f} دولار/{unit}."]
+    vc["raw"] = raw_info
+    if vc["base"] >= floor * 0.98:
+        return []
+    k = floor / vc["base"] if vc["base"] > 0 else 1.0
+    old = vc["base"]
+    vc["base"], vc["down"], vc["up"] = floor, vc["down"] * k, vc["up"] * k
+    for m in vc.get("mix") or []:
+        m["var_cost"] *= k
+    vc["source"] = f"تكلفة مبنية من ثمن المادة الخام: {basis} {refs} — كانت {old:,.0f} أقل من ثمن الخام فرُفعت".strip()
+    if not raw["ref"]:
+        vc["confidence"] = "Low"
+    return [f"التكلفة المتغيرة ({old:,.0f} دولار/{unit}) كانت أقل من ثمن المادة الخام اللازمة وبقية التكاليف "
+            f"({floor:,.0f})، فرُفعت إليه: {basis}."]
 
 
 def _apply_mix(out: Dict[str, Dict[str, Any]], mix: List[Dict[str, Any]], unit: str) -> None:
