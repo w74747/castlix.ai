@@ -13,6 +13,7 @@ def env(monkeypatch, tmp_path):
     import importlib, config, bot
     importlib.reload(config)
     monkeypatch.setattr(config, "COST_LOG_PATH", str(tmp_path / "costs.jsonl"))
+    monkeypatch.setattr(config, "PERSISTENCE_PATH", str(tmp_path / "state.pkl"))   # ملف المشاريع المحفوظة
     monkeypatch.setattr(config, "TAVILY_API_KEY", "t")
     monkeypatch.setenv("CASTLIX_OFFLINE", "1")
     return importlib.reload(bot), config, tmp_path
@@ -125,7 +126,8 @@ def test_pipeline_uses_client_files(env, monkeypatch):
     assert any(f.get("client") and "480,000" in f["content"] for f in seen["findings"])
     assert any("عرض.docx" in n for n in seen["notes"])
     all_text = "\n".join(sent["msgs"])
-    assert "أرسلها هنا" in all_text                              # دعوة لإرسال ملفات إضافية بعد الصدور
+    assert "أرسل ملفات إضافية" in all_text                       # دعوة لإرسال ملفات وإجابات بعد الصدور
+    assert "مشروع #1" in all_text                               # حُفظ المشروع برقم ثابت
 
 
 def test_upload_after_report_offers_update(env, monkeypatch):

@@ -59,6 +59,22 @@ class Project(Base):
     created_at = Column(DateTime, default=datetime.datetime.utcnow)
 
 
+class ProjectFile(Base):
+    """ملف مشروع محفوظ يمكن الرجوع إليه: مدخلات العميل، ولقطة البحث والفرضيات، والأسئلة المفتوحة وإجاباتها."""
+    __tablename__ = "project_files"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(BigInteger, index=True, nullable=False)
+    title = Column(String(300), nullable=False)
+    data = Column(JSON, nullable=True)        # الفكرة والموقع ورأس المال وملفات العميل
+    snapshot = Column(JSON, nullable=True)    # لقطة البحث: المقتطفات والخطة والفرضيات وتفصيل رأس المال
+    questions = Column(JSON, nullable=True)   # الأسئلة الحاسمة (المفتوحة والمجابة)
+    answers = Column(JSON, nullable=True)     # إجابات العميل: مفتاح السؤال ← القيمة
+    version = Column(Integer, default=1)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow)
+
+
 class CostLog(Base):
     """جدول تسجيل التكلفة والاستهلاك الفعلي لكل عملية."""
     __tablename__ = "cost_logs"

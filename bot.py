@@ -59,6 +59,9 @@ from utils.wb_sector import wb_sector_findings
 from utils.tariff_data import tariff_findings
 from utils.trade_data import M49, normalize_hs, trade_findings
 from agents.verifier import verify_overrides
+from agents.questions import apply_answers, build_questions, parse_answers, questions_text
+from agents.assumptions_agent import merge_client_file_overrides
+from utils.project_store import ProjectStore
 from utils.telegram_text import esc, safe_send
 
 logging.basicConfig(
@@ -168,16 +171,20 @@ async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     last = context.user_data.get("last_project")   # آخر مشروع صدر ملفه: يبقى لاستقبال ملفات إضافية لاحقاً
+    active = context.user_data.get("active_project")
     context.user_data.clear()
     if last:
         context.user_data["last_project"] = last
+    if active:
+        context.user_data["active_project"] = active
     keyboard = [
         ["1️⃣ جمع بيانات مشروع جديد", "2️⃣ جمع بيانات شركة قائمة"],
         ["📄 طلب عرض سعر / فاتورة"]
     ]
     await update.message.reply_text(
         "🏛 <b>Castlix — القلعة الرقمية</b>\n"
-        "أهلاً بك. أجمع لك معلومات وبيانات السوق وأرتبها في ملفات جاهزة لاستخدامها في دراستك. اختر المسار المطلوب:",
+        "أهلاً بك. أجمع لك معلومات وبيانات السوق وأرتبها في ملفات جاهزة لاستخدامها في دراستك. اختر المسار المطلوب:\n"
+        "🗂 للرجوع إلى مشروع محفوظ وإكمال معلوماته: /projects",
         reply_markup=ReplyKeyboardMarkup(keyboard, one_time_keyboard=True, resize_keyboard=True),
         parse_mode="HTML"
     )
@@ -346,7 +353,21 @@ async def new_upload_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def after_upload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
-    """ملف يصل بعد صدور ملف البيانات: يُضاف لآخر مشروع ويُعرض إصدار نسخة محدّثة."""
+    """ملف يصل بعد صدور ملف البيانات: يُضاف للمشروع المحفوظ النشط (ويصدر بكلمة «تحديث»)،
+    أو لآخر مشروع بالطريقة القديمة إن لم يكن هناك مشروع محفوظ."""
+    pid = context.user_data.get("active_project")
+    if pid and not context.user_data.get("pending_update"):
+        store = ProjectStore()
+        p = await asyncio.to_thread(store.get, update.effective_user.id, pid)
+        if p:
+            got = await _read_upload(update, context)
+            if got:
+                data = dict(p.get("data") or {})
+                data["client_docs"] = add_client_doc(data.get("client_docs"), *got)
+                await asyncio.to_thread(store.update, pid, data=data)
+                await update.message.reply_text(
+                    f"📎 أضفت الملف إلى مشروع #{pid}. أرسل ملفات أو إجابات أخرى، أو اكتب «تحديث» لإصدار نسخة جديدة.")
+            return ConversationHandler.END
     base = context.user_data.get("pending_update") or context.user_data.get("last_project")
     if not base:
         await update.message.reply_text(
@@ -430,7 +451,8 @@ def official_findings(project: str, location: str, plan: Dict[str, Any], tracker
     return out
 
 
-async def run_new_project(app: Application, chat_id: int, user_id: int, data: Dict[str, Any]) -> None:
+async def run_new_project(app: Application, chat_id: int, user_id: int, data: Dict[str, Any],
+                          project: Dict[str, Any] | None = None) -> None:
     """معالجة غير حاجبة لمسح السوق والنمذجة المالية وحفظ السجلات في PostgreSQL."""
     tracker = CostTracker("NEW_FEASIBILITY", user_id)
     bot = app.bot
@@ -444,127 +466,168 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
     title = short_title(data["project_idea"])
 
     try:
-        # 1. أبحاث ومسح السوق
-        if config.TAVILY_API_KEY or config.EXA_API_KEY:
-            await safe_send(bot, chat_id, f"🔎 <b>{esc(title)}</b>\nجاري جمع بيانات السوق والمنافسين...")
-            try:
-                agent = MarketResearchAgent()
-                market = await asyncio.to_thread(agent.conduct_research, data["project_idea"], data["location"], tracker) or {}
-                market_html = market.get("report_html", "")
-                tracker.stage("market", "ok")
-            except Exception as exc:
-                logger.exception("market failure")
-                tracker.stage("market", f"failed: {type(exc).__name__}")
-                data_notes.append("تعذّر استكمال مسح السوق آلياً؛ رُتّبت البيانات المالية على الفرضيات الافتراضية.")
-        else:
-            tracker.stage("market", "skipped: TAVILY_API_KEY / EXA_API_KEY")
-
-        # 1-ب. وكيل التخطيط + جولة بحث تكميلية بالاستعلامات التي يحددها
         team = StudyTeam()
-        plan: Dict[str, Any] = {}
-        if team.gateway.available_any():
-            plan = await asyncio.to_thread(team.plan, data["project_idea"], data["location"], data.get("capital", ""), tracker)
-            title = short_title(data["project_idea"], plan)
-            extra_q = [q for q in (plan.get("search_queries") or []) if isinstance(q, str)][:6]
-            if extra_q and (config.TAVILY_API_KEY or config.EXA_API_KEY):
+        snapshot = (project or {}).get("snapshot") or None
+        answers = (project or {}).get("answers") or {}
+        if snapshot:
+            # إصدار محدّث لمشروع محفوظ: لقطة البحث نفسها، فلا تتغير الأرقام إلا بإجابات العميل وملفاته
+            await safe_send(bot, chat_id, f"🔁 <b>{esc(title)}</b>\nجاري إصدار نسخة محدّثة بإجاباتك وملفاتك...")
+            market_html = snapshot.get("market_html") or ""
+            market = {"findings": list(snapshot.get("findings") or [])}
+            plan = snapshot.get("plan") or {}
+            title = snapshot.get("title") or short_title(data["project_idea"], plan)
+            capex_bd = snapshot.get("capex_bd")
+            overrides = snapshot.get("overrides") or {}
+            verification = snapshot.get("verification")
+            data_notes.extend(snapshot.get("notes") or [])
+            new_docs = [d for d in (data.get("client_docs") or []) if d.get("name") not in (snapshot.get("client_doc_names") or [])]
+            if new_docs:
+                cf = client_findings(new_docs)
+                market["findings"] += cf
+                data_notes.append("اعتُمدت ملفاتك الجديدة مصدراً للمعلومات: " + "، ".join(d["name"] for d in new_docs) + ".")
                 try:
-                    extra = await asyncio.to_thread(MarketResearchAgent().supplementary_search, extra_q, market.get("findings") or [], tracker)
-                    market["findings"] = (market.get("findings") or []) + extra
-                    tracker.stage("planner", f"ok: +{len(extra)} مصدر")
+                    ov_new, _n = await asyncio.to_thread(
+                        build_overrides, data["project_idea"], data["location"], None, market["findings"], tracker,
+                        None, data.get("known_figures") or "", plan.get("industry"), "")
+                    overrides = merge_client_file_overrides(overrides, ov_new, market["findings"])
+                    tracker.stage("client_files", f"ok: {len(new_docs)} ملف جديد")
                 except Exception as exc:
-                    logger.exception("supplementary search error")
-                    tracker.stage("planner", f"failed: {type(exc).__name__}")
-
-            # بحث موجّه في مواقع الجهات المتخصصة بقطاع المشروع (OECD-FAO، EIA، USGS، ITU، UNCTAD...)
+                    logger.exception("client file assumptions error")
+                    tracker.stage("client_files", f"failed: {type(exc).__name__}")
+        else:
+            # 1. أبحاث ومسح السوق
             if config.TAVILY_API_KEY or config.EXA_API_KEY:
+                await safe_send(bot, chat_id, f"🔎 <b>{esc(title)}</b>\nجاري جمع بيانات السوق والمنافسين...")
                 try:
-                    ctry = resolve_country(data["location"]) or {}
-                    items = sector_queries(classify_sectors(data["project_idea"], plan),
-                                           str(plan.get("product_en") or data["project_idea"])[:80],
-                                           COUNTRY_EN.get(ctry.get("iso3", ""), data["location"]))
-                    extra = await asyncio.to_thread(MarketResearchAgent().sector_search, items,
-                                                    market.get("findings") or [], tracker)
-                    market["findings"] = (market.get("findings") or []) + extra
-                    tracker.stage("sector_search", f"ok: +{len(extra)} مصدر")
+                    agent = MarketResearchAgent()
+                    market = await asyncio.to_thread(agent.conduct_research, data["project_idea"], data["location"], tracker) or {}
+                    market_html = market.get("report_html", "")
+                    tracker.stage("market", "ok")
                 except Exception as exc:
-                    logger.exception("sector search error")
-                    tracker.stage("sector_search", f"failed: {type(exc).__name__}")
+                    logger.exception("market failure")
+                    tracker.stage("market", f"failed: {type(exc).__name__}")
+                    data_notes.append("تعذّر استكمال مسح السوق آلياً؛ رُتّبت البيانات المالية على الفرضيات الافتراضية.")
+            else:
+                tracker.stage("market", "skipped: TAVILY_API_KEY / EXA_API_KEY")
 
-        # 1-ب-2. البيانات الرسمية المجانية: IMF وComtrade وWITS وFAOSTAT والبنك الدولي وPink Sheet وUSDA (مخزنة مؤقتاً)
-        await safe_send(bot, chat_id, f"🏛 <b>{esc(title)}</b>\nجاري جمع البيانات الرسمية حسب قطاع المشروع (البنك الدولي، IMF، Comtrade، FAOSTAT، USDA)...")
-        official = await asyncio.to_thread(official_findings, data["project_idea"], data["location"], plan, tracker)
-        market["findings"] = (market.get("findings") or []) + official
+            # 1-ب. وكيل التخطيط + جولة بحث تكميلية بالاستعلامات التي يحددها
+            plan: Dict[str, Any] = {}
+            if team.gateway.available_any():
+                plan = await asyncio.to_thread(team.plan, data["project_idea"], data["location"], data.get("capital", ""), tracker)
+                title = short_title(data["project_idea"], plan)
+                extra_q = [q for q in (plan.get("search_queries") or []) if isinstance(q, str)][:6]
+                if extra_q and (config.TAVILY_API_KEY or config.EXA_API_KEY):
+                    try:
+                        extra = await asyncio.to_thread(MarketResearchAgent().supplementary_search, extra_q, market.get("findings") or [], tracker)
+                        market["findings"] = (market.get("findings") or []) + extra
+                        tracker.stage("planner", f"ok: +{len(extra)} مصدر")
+                    except Exception as exc:
+                        logger.exception("supplementary search error")
+                        tracker.stage("planner", f"failed: {type(exc).__name__}")
 
-        # 1-ج. ملفات العميل: مقتطفات قابلة للاستشهاد («ملف العميل») تُضاف بعد نتائج البحث
-        cdocs = data.get("client_docs") or []
-        if cdocs:
-            cf = client_findings(cdocs)
-            market["findings"] = (market.get("findings") or []) + cf
-            tracker.stage("client_files", f"ok: {len(cdocs)} ملف، {len(cf)} مقتطف")
-            data_notes.append("اعتُمدت ملفات العميل مصدراً للمعلومات: " + "، ".join(d["name"] for d in cdocs) + ".")
+                # بحث موجّه في مواقع الجهات المتخصصة بقطاع المشروع (OECD-FAO، EIA، USGS، ITU، UNCTAD...)
+                if config.TAVILY_API_KEY or config.EXA_API_KEY:
+                    try:
+                        ctry = resolve_country(data["location"]) or {}
+                        items = sector_queries(classify_sectors(data["project_idea"], plan),
+                                               str(plan.get("product_en") or data["project_idea"])[:80],
+                                               COUNTRY_EN.get(ctry.get("iso3", ""), data["location"]))
+                        extra = await asyncio.to_thread(MarketResearchAgent().sector_search, items,
+                                                        market.get("findings") or [], tracker)
+                        market["findings"] = (market.get("findings") or []) + extra
+                        tracker.stage("sector_search", f"ok: +{len(extra)} مصدر")
+                    except Exception as exc:
+                        logger.exception("sector search error")
+                        tracker.stage("sector_search", f"failed: {type(exc).__name__}")
 
-        # تنبيه قِدم البيانات: ما عمره أكثر من سنتين يوسم ⚠ في الإحالات ويُذكر في الملاحظات
-        n_old = mark_stale(market.get("findings") or [])
-        if n_old:
-            data_notes.append(stale_note(market["findings"]))
-            tracker.stage("data_age", f"ok: {n_old} مصدر قديم")
+            # 1-ب-2. البيانات الرسمية المجانية: IMF وComtrade وWITS وFAOSTAT والبنك الدولي وPink Sheet وUSDA (مخزنة مؤقتاً)
+            await safe_send(bot, chat_id, f"🏛 <b>{esc(title)}</b>\nجاري جمع البيانات الرسمية حسب قطاع المشروع (البنك الدولي، IMF، Comtrade، FAOSTAT، USDA)...")
+            official = await asyncio.to_thread(official_findings, data["project_idea"], data["location"], plan, tracker)
+            market["findings"] = (market.get("findings") or []) + official
 
-        # 1-د. رأس المال بنداً بنداً: تسعير المعدات والإنشاء والإيجار والرسوم من بحث ويب مخصص لكل بند
-        capex_bd = None
-        if (config.TAVILY_API_KEY or config.EXA_API_KEY) and team.gateway.available_any():
-            await safe_send(bot, chat_id, f"💰 <b>{esc(title)}</b>\nجاري تسعير المعدات والإنشاء والإيجارات من السوق...")
+            # 1-ج. ملفات العميل: مقتطفات قابلة للاستشهاد («ملف العميل») تُضاف بعد نتائج البحث
+            cdocs = data.get("client_docs") or []
+            if cdocs:
+                cf = client_findings(cdocs)
+                market["findings"] = (market.get("findings") or []) + cf
+                tracker.stage("client_files", f"ok: {len(cdocs)} ملف، {len(cf)} مقتطف")
+                data_notes.append("اعتُمدت ملفات العميل مصدراً للمعلومات: " + "، ".join(d["name"] for d in cdocs) + ".")
+
+            # تنبيه قِدم البيانات: ما عمره أكثر من سنتين يوسم ⚠ في الإحالات ويُذكر في الملاحظات
+            n_old = mark_stale(market.get("findings") or [])
+            if n_old:
+                data_notes.append(stale_note(market["findings"]))
+                tracker.stage("data_age", f"ok: {n_old} مصدر قديم")
+
+            # 1-د. رأس المال بنداً بنداً: تسعير المعدات والإنشاء والإيجار والرسوم من بحث ويب مخصص لكل بند
+            capex_bd = None
+            if (config.TAVILY_API_KEY or config.EXA_API_KEY) and team.gateway.available_any():
+                await safe_send(bot, chat_id, f"💰 <b>{esc(title)}</b>\nجاري تسعير المعدات والإنشاء والإيجارات من السوق...")
+                try:
+                    capex_bd = await asyncio.to_thread(
+                        estimate_capex, data["project_idea"], data["location"], data.get("capital", ""),
+                        market.get("findings") or [], tracker, data.get("known_figures") or "", plan)
+                    if capex_bd:
+                        market["findings"] = (market.get("findings") or []) + capex_bd.findings
+                        data_notes.extend(capex_bd.notes)
+                        tracker.stage("capex", f"ok: {len(capex_bd.items)} بند، {capex_bd.totals()['base']:,.0f} دولار، "
+                                               f"{capex_bd.sourced_share():.0%} بأسعار منشورة")
+                    else:
+                        tracker.stage("capex", "empty")
+                except Exception as exc:
+                    logger.exception("capex error")
+                    tracker.stage("capex", f"failed: {type(exc).__name__}")
+
+            # 2. استخراج الفرضيات من البحث وبيانات الدولة الرسمية (لا رقم بلا مصدر)
+            overrides: Dict[str, Dict[str, Any]] = {}
             try:
-                capex_bd = await asyncio.to_thread(
-                    estimate_capex, data["project_idea"], data["location"], data.get("capital", ""),
-                    market.get("findings") or [], tracker, data.get("known_figures") or "", plan)
-                if capex_bd:
-                    market["findings"] = (market.get("findings") or []) + capex_bd.findings
-                    data_notes.extend(capex_bd.notes)
-                    tracker.stage("capex", f"ok: {len(capex_bd.items)} بند، {capex_bd.totals()['base']:,.0f} دولار، "
-                                           f"{capex_bd.sourced_share():.0%} بأسعار منشورة")
-                else:
-                    tracker.stage("capex", "empty")
+                capex_usd, _ = parse_capital(data.get("capital"))
+                overrides, notes = await asyncio.to_thread(
+                    build_overrides,
+                    data["project_idea"],
+                    data["location"],
+                    capex_usd,
+                    market.get("findings") or [],
+                    tracker,
+                    None,
+                    data.get("known_figures") or "",
+                    plan.get("industry"),
+                    capex_bd.context_for_assumptions() if capex_bd else "",
+                )
+                data_notes.extend(apply_rent_to_opex(overrides, capex_bd))
+                tracker.stage("assumptions", f"ok: {len(overrides)} فرضية من البحث/البيانات الرسمية")
+                data_notes.extend(notes)
             except Exception as exc:
-                logger.exception("capex error")
-                tracker.stage("capex", f"failed: {type(exc).__name__}")
+                logger.exception("assumptions error")
+                tracker.stage("assumptions", f"failed: {type(exc).__name__}")
 
-        # 2. استخراج الفرضيات من البحث وبيانات الدولة الرسمية (لا رقم بلا مصدر)
-        overrides: Dict[str, Dict[str, Any]] = {}
-        try:
-            capex_usd, _ = parse_capital(data.get("capital"))
-            overrides, notes = await asyncio.to_thread(
-                build_overrides,
-                data["project_idea"],
-                data["location"],
-                capex_usd,
-                market.get("findings") or [],
-                tracker,
-                None,
-                data.get("known_figures") or "",
-                plan.get("industry"),
-                capex_bd.context_for_assumptions() if capex_bd else "",
-            )
-            data_notes.extend(apply_rent_to_opex(overrides, capex_bd))
-            tracker.stage("assumptions", f"ok: {len(overrides)} فرضية من البحث/البيانات الرسمية")
-            data_notes.extend(notes)
-        except Exception as exc:
-            logger.exception("assumptions error")
-            tracker.stage("assumptions", f"failed: {type(exc).__name__}")
+            # 2-ب. وكيل التدقيق: يطابق كل رقم بمصدره ويخفض ثقة ما لا يدعمه مصدره
+            verification = None
+            if overrides:
+                try:
+                    overrides, vnotes, vreport = await asyncio.to_thread(
+                        verify_overrides, overrides, market.get("findings") or [], tracker)
+                    verification = vreport.to_dict()
+                    if capex_bd and capex_bd.verify_rows:
+                        verification["rows"] += capex_bd.verify_rows
+                    data_notes.extend(vnotes)
+                    tracker.stage("verifier", f"ok: {vreport.checked} مُدقق، {vreport.count('unsupported')} غير مدعوم")
+                except Exception as exc:
+                    logger.exception("verifier error")
+                    tracker.stage("verifier", f"failed: {type(exc).__name__}")
 
-        # 2-ب. وكيل التدقيق: يطابق كل رقم بمصدره ويخفض ثقة ما لا يدعمه مصدره
-        verification = None
-        if overrides:
-            try:
-                overrides, vnotes, vreport = await asyncio.to_thread(
-                    verify_overrides, overrides, market.get("findings") or [], tracker)
-                verification = vreport.to_dict()
-                if capex_bd and capex_bd.verify_rows:
-                    verification["rows"] += capex_bd.verify_rows
-                data_notes.extend(vnotes)
-                tracker.stage("verifier", f"ok: {vreport.checked} مُدقق، {vreport.count('unsupported')} غير مدعوم")
-            except Exception as exc:
-                logger.exception("verifier error")
-                tracker.stage("verifier", f"failed: {type(exc).__name__}")
+            snapshot = {
+                "title": title, "market_html": market_html, "plan": plan,
+                "findings": [{**f, "content": (f.get("content") or "")[:1500]} for f in (market.get("findings") or [])],
+                "capex_bd": capex_bd.to_dict() if hasattr(capex_bd, "to_dict") else capex_bd,
+                "overrides": overrides, "verification": verification, "notes": list(data_notes),
+                "client_doc_names": [d.get("name") for d in (data.get("client_docs") or [])],
+            }
+
+        # 2-ج. إجابات العميل على الأسئلة الحاسمة: تُعتمد كما هي بثقة مرتفعة
+        overrides, ans_notes, ans_capital = apply_answers(overrides, answers)
+        data_notes.extend(ans_notes)
+        capital = ans_capital or data.get("capital", "")
 
         # 3. بناء النموذج المالي التفاعلي
         await safe_send(bot, chat_id, f"📐 <b>{esc(title)}</b>\nجاري ترتيب البيانات المالية...")
@@ -573,7 +636,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 FinancialModelingAgent().generate_financial_model,
                 data["project_idea"],
                 data["location"],
-                data.get("capital", "ابحث أنت"),
+                capital or "ابحث أنت",
                 market or None,
                 overrides or None,
                 tracker,
@@ -599,7 +662,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 await safe_send(bot, chat_id, f"📚 <b>{esc(title)}</b>\nجاري ترتيب البيانات في ملف وتدقيقها (عدة دقائق)...")
                 try:
                     draft = await asyncio.to_thread(
-                        team.run, data["project_idea"], data["location"], data.get("capital", ""), findings,
+                        team.run, data["project_idea"], data["location"], capital, findings,
                         fin.metrics, fin.scenarios, fin.tornado, fin.undocumented, fin.total_assumptions, wacc,
                         tracker, plan or None, None, reverse=fin.reverse, assumptions=fin.assumptions,
                         failure=fin.failure,
@@ -615,7 +678,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 reco = draft.recommendation if draft else recommend(
                     fin.metrics, wacc, fin.undocumented, fin.total_assumptions)
                 pdf_bytes = await asyncio.to_thread(
-                    build_project_pdf, data["project_idea"], data["location"], data.get("capital", ""),
+                    build_project_pdf, data["project_idea"], data["location"], capital,
                     draft, fin.metrics, fin.scenarios, fin.tornado, fin.assumptions, findings, market_html,
                     data_notes, reco, verification, fin.reverse, fin.failure,
                 )
@@ -631,7 +694,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
             # 4. العرض التقديمي: يبنيه البوت من الأرقام نفسها بقالب Castlix (PPTX قابل للتعديل + PDF)
             try:
                 deck = await asyncio.to_thread(
-                    build_deck, data["project_idea"], data["location"], data.get("capital", ""), draft,
+                    build_deck, data["project_idea"], data["location"], capital, draft,
                     metrics=fin.metrics, scenarios=fin.scenarios, tornado=fin.tornado, findings=findings,
                     recommendation=reco, failure=fin.failure, assumptions=fin.assumptions, reverse=fin.reverse,
                     market_summary=market_html,
@@ -644,6 +707,26 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
             except Exception as exc:
                 logger.exception("presentation error")
                 tracker.stage("presentation", f"failed: {type(exc).__name__}")
+
+        # 4-ب. حفظ المشروع برقم ثابت، وإرسال الأسئلة الحاسمة التي تحتاج إجابة من العميل
+        pid = (project or {}).get("id")
+        if fin:
+            try:
+                questions = build_questions(fin.assumptions, overrides, answers)
+                store = ProjectStore()
+                if pid:
+                    store.update(pid, title=title, data=data, snapshot=snapshot, questions=questions, answers=answers,
+                                 version=int((project or {}).get("version") or 1) + 1)
+                else:
+                    pid = await asyncio.to_thread(store.create, user_id, title, data, snapshot, questions, answers)
+                ud = getattr(app, "user_data", None)
+                if ud is not None:
+                    ud[user_id]["active_project"] = pid
+                await safe_send(bot, chat_id, questions_text(pid, title, questions, len(answers)))
+                tracker.stage("project_file", f"ok: #{pid}, {len(questions)} سؤال")
+            except Exception as exc:
+                logger.exception("project store error")
+                tracker.stage("project_file", f"failed: {type(exc).__name__}")
 
         # 5. توثيق وحفظ سجل المشروع في PostgreSQL
         if SessionLocal:
@@ -672,11 +755,89 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 if db:
                     db.close()
 
-        await safe_send(bot, chat_id, f"✅ اكتمل جمع بيانات: <b>{esc(title)}</b>\n"
-                        "📎 إن كانت لديك ملفات إضافية عن المشروع فأرسلها هنا، وسأصدر نسخة محدّثة من الملف.")
+        await safe_send(bot, chat_id, f"✅ اكتمل جمع بيانات: <b>{esc(title)}</b>"
+                        + (f" (مشروع #{pid})" if pid else "") + "\n"
+                        "📎 أجب عن الأسئلة أعلاه أو أرسل ملفات إضافية، ثم اكتب «تحديث» لإصدار نسخة محدّثة.")
     finally:
         cache.release_lock(user_id)
         await finish_tracker(app, tracker)
+
+
+# -----------------------------------------------------------------------------
+# المشاريع المحفوظة: الرجوع إليها، والإجابة عن الأسئلة الحاسمة، وإصدار نسخة محدّثة
+# -----------------------------------------------------------------------------
+UPDATE_WORDS = ("تحديث", "حدث", "حدّث", "update", "إصدار", "اصدار")
+
+
+async def projects_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
+    items = await asyncio.to_thread(ProjectStore().list, uid)
+    if not items:
+        await update.message.reply_text("لا توجد مشاريع محفوظة بعد. أرسل /start لجمع بيانات مشروع جديد.")
+        return
+    lines = ["🗂 <b>مشاريعك المحفوظة</b>", ""]
+    for p in items:
+        open_q = len(p.get("questions") or [])
+        lines.append(f"<b>#{p['id']}</b> — {esc(p['title'])} (نسخة {p.get('version') or 1}، "
+                     f"{open_q} سؤال مفتوح، {len(p.get('answers') or {})} إجابة)")
+    lines += ["", "لفتح مشروع: /project ورقمه، مثل <code>/project " + str(items[0]["id"]) + "</code>"]
+    await safe_send(context.bot, update.effective_chat.id, "\n".join(lines))
+
+
+async def project_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    uid = update.effective_user.id
+    arg = "".join(context.args or []).translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")).lstrip("#")
+    if not arg.isdigit():
+        await update.message.reply_text("اكتب رقم المشروع بعد الأمر، مثل: /project 12 (القائمة في /projects).")
+        return
+    p = await asyncio.to_thread(ProjectStore().get, uid, int(arg))
+    if not p:
+        await update.message.reply_text("لم أجد مشروعاً بهذا الرقم في مشاريعك. راجع /projects.")
+        return
+    context.user_data["active_project"] = p["id"]
+    await safe_send(context.bot, update.effective_chat.id,
+                    questions_text(p["id"], p["title"], p.get("questions") or [], len(p.get("answers") or {})))
+
+
+async def project_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """رسالة نصية خارج الحوار: إجابات عن أسئلة المشروع النشط، أو «تحديث» لإصدار نسخة جديدة."""
+    uid = update.effective_user.id
+    pid = context.user_data.get("active_project")
+    if not pid:
+        await update.message.reply_text("أرسل /start لمشروع جديد، أو /projects للرجوع إلى مشروع محفوظ.")
+        return
+    store = ProjectStore()
+    p = await asyncio.to_thread(store.get, uid, pid)
+    if not p:
+        context.user_data.pop("active_project", None)
+        await update.message.reply_text("لم أعد أجد هذا المشروع. راجع /projects.")
+        return
+    text = (update.message.text or "").strip()
+    if any(w == text or text.startswith(w) for w in UPDATE_WORDS):
+        if not cache.acquire_lock(uid, timeout_seconds=PIPELINE_LOCK_SECONDS):
+            await update.message.reply_text("⏳ لديك طلب قيد المعالجة بالفعل. أعد المحاولة بعد اكتماله.")
+            return
+        await update.message.reply_text(f"⏳ أُصدر الآن نسخة محدّثة من مشروع #{pid} بإجاباتك ({len(p.get('answers') or {})}).")
+        context.application.create_task(run_new_project(context.application, update.effective_chat.id, uid,
+                                                        p.get("data") or {}, project=p))
+        return
+    got, errors = parse_answers(text, p.get("questions") or [])
+    if not got:
+        await safe_send(context.bot, update.effective_chat.id,
+                        ("⚠️ " + " ".join(esc(e) for e in errors) + "\n" if errors else "")
+                        + f"لم أجد إجابة بالشكل المطلوب لمشروع #{pid}. اكتب رقم السؤال ثم القيمة، مثل "
+                          "<code>1: 1200</code>، أو اكتب <b>تحديث</b> لإصدار نسخة جديدة. الأسئلة: /project " + str(pid))
+        return
+    answers = {**(p.get("answers") or {}), **got}
+    remaining = [q for q in (p.get("questions") or []) if q["key"] not in answers]
+    await asyncio.to_thread(store.update, pid, answers=answers)
+    by_key = {q["key"]: q for q in p.get("questions") or []}
+    lines = [f"✅ حفظت {len(got)} إجابة لمشروع #{pid}:"]
+    for k, a in got.items():
+        lines.append(f"• {by_key[k]['n']}) {esc(a['text'])}")
+    lines += [f"⚠️ {esc(e)}" for e in errors]
+    lines.append(f"بقي {len(remaining)} سؤال مفتوح. أرسل المزيد، أو اكتب <b>تحديث</b> لإصدار نسخة جديدة الآن.")
+    await safe_send(context.bot, update.effective_chat.id, "\n".join(lines))
 
 
 # -----------------------------------------------------------------------------
@@ -913,7 +1074,10 @@ def build_application() -> Application:
     )
     app.add_handler(CommandHandler("whoami", whoami))
     app.add_handler(CommandHandler("balance", balance_cmd, filters=AUTH))
+    app.add_handler(CommandHandler("projects", projects_cmd, filters=AUTH))
+    app.add_handler(CommandHandler("project", project_cmd, filters=AUTH))
     app.add_handler(conv)
+    app.add_handler(MessageHandler(TEXT, project_text))   # إجابات الأسئلة و«تحديث» خارج الحوار
     app.add_handler(MessageHandler(~AUTH & ~filters.Regex(r"^/whoami"), deny), group=1)
     app.add_error_handler(on_error)
     return app
