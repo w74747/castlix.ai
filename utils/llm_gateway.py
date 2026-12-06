@@ -36,10 +36,23 @@ DEFAULT_MODELS: Dict[str, str] = {
     "deepseek": _env("DEEPSEEK_MODEL", "deepseek-v4-pro"),
     "xai": _env("XAI_MODEL", "grok-4.7"),
     "together": _env("TOGETHER_MODEL", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
+    # Gemini عبر واجهة Google المتوافقة مع OpenAI. غير مفعّل في الترتيب الافتراضي؛ يُفعَّل بـ LLM_ORDER_HEAVY مثلاً.
+    "gemini": _env("GEMINI_MODEL", "gemini-4-neon"),
 }
-DEFAULT_ORDER: List[str] = [
-    p.strip() for p in _env("LLM_ORDER", "claude,deepseek,xai,together").split(",") if p.strip()
-]
+
+
+def _order(raw: str) -> List[str]:
+    return [p.strip() for p in raw.split(",") if p.strip()]
+
+
+DEFAULT_ORDER: List[str] = _order(_env("LLM_ORDER", "claude,deepseek,xai,together"))
+# ترتيب مزودين خاص بكل مستوى (اختياري)، مثلاً LLM_ORDER_HEAVY=gemini,claude لتجربة Gemini في الكتابة
+# مع بقاء Claude بديلاً. إن لم يُضبط يُستخدم LLM_ORDER.
+TIER_ORDER: Dict[str, List[str]] = {
+    t: _order(os.getenv(f"LLM_ORDER_{t.upper()}") or "") for t in ("heavy", "light", "fast")
+}
+# جهد التفكير لـ Gemini: minimal | low | medium | high | xhigh (فارغ = افتراضي النموذج)
+GEMINI_EFFORT = _env("GEMINI_EFFORT", "")
 # عمق التفكير لـ Claude: low | medium | high | xhigh | max
 CLAUDE_EFFORT = _env("CLAUDE_EFFORT", "high")
 
@@ -92,6 +105,8 @@ PROVIDER_MAX_TOKENS: Dict[str, int] = {
     "deepseek": int(_env("DEEPSEEK_MAX_TOKENS", "32000")),
     "xai": int(_env("XAI_MAX_TOKENS", str(OPENAI_COMPAT_MAX_TOKENS))),
     "together": int(_env("TOGETHER_MAX_TOKENS", str(OPENAI_COMPAT_MAX_TOKENS))),
+    # Gemini 4: نافذة المخرجات المتزامنة 65,536 ويحتسب التفكير منها
+    "gemini": int(_env("GEMINI_MAX_TOKENS", "32000")),
 }
 
 # قاطع الدائرة: مزود رفض لسبب في الحساب (رصيد منتهٍ أو مفتاح غير صالح) يُتخطى 30 دقيقة،
@@ -150,6 +165,7 @@ class LLMGateway:
         self.deepseek_key = os.getenv("DEEPSEEK_API_KEY")
         self.xai_key = os.getenv("XAI_API_KEY")
         self.together_key = os.getenv("TOGETHER_API_KEY")
+        self.gemini_key = os.getenv("GEMINI_API_KEY")
 
         self.claude_client = Anthropic(api_key=self.anthropic_key) if (Anthropic and self.anthropic_key) else None
         self._openai_clients: Dict[str, Any] = {}
@@ -160,6 +176,9 @@ class LLMGateway:
                 self._openai_clients["xai"] = OpenAI(api_key=self.xai_key, base_url="https://api.x.ai/v1")
             if self.together_key:
                 self._openai_clients["together"] = OpenAI(api_key=self.together_key, base_url="https://api.together.xyz/v1")
+            if self.gemini_key:
+                self._openai_clients["gemini"] = OpenAI(
+                    api_key=self.gemini_key, base_url="https://generativelanguage.googleapis.com/v1beta/openai/")
 
     # ------------------------------------------------------------------
     def available(self, provider: str) -> bool:
@@ -207,7 +226,8 @@ class LLMGateway:
     def prewarm(self, system_prompt: str, shared_context: str, tier: str = "heavy", tracker=None) -> bool:
         """يكتب السياق المشترك في الذاكرة المؤقتة قبل إطلاق الوكلاء بالتوازي (max_tokens=0، بلا مخرجات).
         بدونه تدفع الطلبات المتوازية كلها السعر الكامل لأن أياً منها لا يقرأ ما يكتبه الآخر."""
-        if not shared_context or not self._usable("claude") or (DEFAULT_ORDER and DEFAULT_ORDER[0] != "claude"):
+        order = self._order_for(tier)
+        if not shared_context or not self._usable("claude") or (order and order[0] != "claude"):
             return False
         model = claude_model_for(tier)
         kw = self._claude_kwargs(model, 0, system_prompt, TIER_EFFORT.get(tier, CLAUDE_EFFORT))
@@ -228,10 +248,15 @@ class LLMGateway:
         kw: Dict[str, Any] = {}
         if json_mode:
             kw["response_format"] = {"type": "json_object"}
+        if provider == "gemini":
+            # نماذج Gemini 4 تفكّر دائماً، وGoogle توصي بترك temperature على افتراضيها
+            if GEMINI_EFFORT:
+                kw["reasoning_effort"] = GEMINI_EFFORT
+        else:
+            kw["temperature"] = temperature
         res = client.chat.completions.create(
             model=model,
             messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": prompt}],
-            temperature=temperature,
             max_tokens=min(max_tokens, PROVIDER_MAX_TOKENS.get(provider, OPENAI_COMPAT_MAX_TOKENS)),
             **kw,
         )
@@ -281,6 +306,10 @@ class LLMGateway:
         return content.strip()
 
     @staticmethod
+    def _order_for(tier: str) -> List[str]:
+        return TIER_ORDER.get(tier) or DEFAULT_ORDER
+
+    @staticmethod
     def _model_label(p: str, tier: str) -> str:
         return claude_model_for(tier) if p == "claude" else DEFAULT_MODELS.get(p, "")
 
@@ -315,7 +344,7 @@ class LLMGateway:
     ) -> str:
         """تجربة المزودين تباعاً؛ إذا تعثر الأول ينتقل فوراً للثاني لضمان عدم توقف النظام.
         tier يحدد نموذج Claude وجهده (heavy | light | fast)، وshared_context سياق مشترك يُخزَّن مؤقتاً."""
-        order = preferred_order or DEFAULT_ORDER
+        order = preferred_order or self._order_for(tier)
         last_error: Optional[Exception] = None
 
         for p in order:
@@ -344,7 +373,7 @@ class LLMGateway:
     ) -> Dict[str, Any]:
         """مثل generate_with_failover لكن يضمن JSON صالحاً: وضع JSON لدى المزودين المتوافقين مع OpenAI،
         وتحليل متسامح، وإن جاء الرد تالفاً يُعاد الطلب مرة على المزود نفسه ثم ينتقل للتالي."""
-        order = preferred_order or DEFAULT_ORDER
+        order = preferred_order or self._order_for(tier)
         last_error: Optional[Exception] = None
         sys_json = system_prompt + "\n\nأعد كائن JSON واحداً صالحاً فقط، بلا أي نص قبله أو بعده وبلا أسوار ```."
         for p in order:
