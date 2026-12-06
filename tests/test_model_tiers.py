@@ -168,3 +168,35 @@ def test_study_team_routes_tiers_and_shares_writer_prefix():
     assert g.warm == [(WRITER_SYSTEM, writers[0]["shared_context"])]
     light = {sys_p.split("\n")[0] for sys_p, kw in g.calls if kw.get("tier") == "light"}
     assert {p.split("\n")[0] for p in (PLANNER_PROMPT, RISK_PROMPT, MISSING_PROMPT)} <= light
+
+
+def test_tier_order_routes_heavy_to_gemini(monkeypatch):
+    monkeypatch.setattr(gw, "_DOWN", {})
+    monkeypatch.setattr(gw, "TIER_ORDER", {"heavy": ["gemini", "claude"], "light": [], "fast": []})
+    monkeypatch.setattr(gw, "DEFAULT_ORDER", ["claude"])
+    g = gw.LLMGateway()
+    monkeypatch.setattr(g, "available", lambda p: p in ("gemini", "claude"))
+    calls = []
+    monkeypatch.setattr(g, "_call_single", lambda p, *a, **kw: calls.append((p, kw.get("tier"))) or "ok")
+    g.generate_with_failover("p", "s")                 # heavy → Gemini أولاً
+    g.generate_with_failover("p", "s", tier="light")   # light → الترتيب العام
+    assert calls == [("gemini", "heavy"), ("claude", "light")]
+    assert not g.prewarm("s", "ctx")                    # لا تسخين لذاكرة Claude إن لم يكن هو الأول
+
+
+def test_gemini_call_uses_effort_not_temperature(monkeypatch):
+    monkeypatch.setattr(gw, "GEMINI_EFFORT", "medium")
+    seen = {}
+
+    class _Completions:
+        def create(self, **kw):
+            seen.update(kw)
+            return SimpleNamespace(usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+                                   choices=[SimpleNamespace(message=SimpleNamespace(content="نص"), finish_reason="stop")])
+
+    g = gw.LLMGateway()
+    g._openai_clients["gemini"] = SimpleNamespace(chat=SimpleNamespace(completions=_Completions()))
+    t = CostTracker("test", 1)
+    assert g._call_openai_compatible("gemini", "p", "s", "gemini-4-neon", 0.2, 32000, t) == "نص"
+    assert seen["reasoning_effort"] == "medium" and "temperature" not in seen
+    assert t.llm_cost_by_model()["gemini-4-neon"] == pytest.approx((10 * 3 + 5 * 15) / 1e6)
