@@ -11,6 +11,7 @@ bot.py — بوت Castlix (القلعة الرقمية) على تليجرام ل
   * تصفية ذكية لأخطاء النشر (Conflict Error Filter) لمنع الرسائل المزعجة أثناء التحديث.
 """
 import asyncio
+import datetime
 import logging
 import os
 import uuid
@@ -58,6 +59,7 @@ from utils.sector_sources import classify as classify_sectors, sector_queries, s
 from utils.usda_psd import psd_findings, select as select_psd
 from utils.wb_sector import wb_sector_findings
 from utils.tariff_data import tariff_findings
+from utils.opex_sources import national_stats_findings, opex_queries, wage_findings
 from utils.trade_data import M49, normalize_hs, trade_findings
 from agents.verifier import verify_overrides
 from agents.opportunity_scan import OpportunityScanAgent, collect_official as scan_official, research_queries
@@ -450,6 +452,10 @@ def official_findings(project: str, location: str, plan: Dict[str, Any], tracker
             return []
 
     out += step("imf", imf_findings, iso3, name_ar)
+    # الأجور حسب المهنة (ILOSTAT) وبوابة البيانات الوطنية المفتوحة إن وُجدت للدولة
+    out += step("ilostat", wage_findings, iso3, name_ar)
+    kws = [str(plan.get("product_en") or "")] + [str(x) for x in (plan.get("raw_materials") or [])[:1]]
+    out += step("national_stats", national_stats_findings, iso3, [k for k in kws if k], name_ar)
     # مصادر حسب قطاع المشروع (utils/sector_sources): مؤشرات البنك الدولي، أسعار السلع، USDA PSD
     keys = classify_sectors(project, plan)
     sp = source_plan(keys)
@@ -555,9 +561,11 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                 if config.TAVILY_API_KEY or config.EXA_API_KEY:
                     try:
                         ctry = resolve_country(data["location"]) or {}
-                        items = sector_queries(classify_sectors(data["project_idea"], plan),
-                                               str(plan.get("product_en") or data["project_idea"])[:80],
-                                               COUNTRY_EN.get(ctry.get("iso3", ""), data["location"]))
+                        product_en = str(plan.get("product_en") or data["project_idea"])[:80]
+                        country_en = COUNTRY_EN.get(ctry.get("iso3", ""), data["location"])
+                        items = sector_queries(classify_sectors(data["project_idea"], plan), product_en, country_en)
+                        # المصروفات الثابتة: تعرفة الكهرباء والمياه من جهات التنظيم، والإيجارات، ومرجع UNIDO
+                        items += opex_queries(ctry.get("iso3"), country_en, product_en, datetime.date.today().year)
                         extra = await asyncio.to_thread(MarketResearchAgent().sector_search, items,
                                                         market.get("findings") or [], tracker)
                         market["findings"] = (market.get("findings") or []) + extra
@@ -619,6 +627,7 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                     data.get("known_figures") or "",
                     plan.get("industry"),
                     capex_bd.context_for_assumptions() if capex_bd else "",
+                    MarketResearchAgent() if (config.TAVILY_API_KEY or config.EXA_API_KEY) else None,
                 )
                 data_notes.extend(apply_rent_to_opex(overrides, capex_bd))
                 tracker.stage("assumptions", f"ok: {len(overrides)} فرضية من البحث/البيانات الرسمية")

@@ -330,6 +330,66 @@ def reverse_sensitivity(p: Params, top: int = 3, drop: float = 0.30) -> List[Dic
     return out
 
 
+# المفتاح ← (الوصف، النطاق الأدنى والأعلى للبحث كمضاعف للقيمة الحالية أو قيمة مطلقة)
+BREAKEVEN_KEYS: Dict[str, str] = {
+    "price": "سعر بيع الوحدة", "var_cost": "التكلفة المتغيرة للوحدة", "capacity": "الطاقة الإنتاجية",
+    "util_y1": "الاستغلال في السنة 1", "util_step": "الزيادة السنوية في الاستغلال",
+    "fixed_opex": "المصروفات الثابتة", "capex": "النفقات الرأسمالية", "nwc_pct": "رأس المال العامل",
+    "interest": "سعر الفائدة",
+}
+
+
+def _bounds(p: Params, key: str) -> tuple:
+    v = float(getattr(p, key))
+    if key == "util_y1":
+        return 0.01, max(0.01, p.util_max)
+    if key == "util_step":
+        return 0.0, 0.5
+    if key == "nwc_pct":
+        return 0.0, 1.0
+    if key == "interest":
+        return 0.0, 0.6
+    if key == "var_cost":
+        return 0.0, max(p.price, v) * 2
+    return max(v / 50, 1e-9), max(v * 20, 1.0)
+
+
+def breakeven(p: Params, key: str, steps: int = 80) -> Dict[str, Any]:
+    """حد الجدوى لافتراض واحد: قيمته التي يصبح عندها صافي القيمة الحالية صفراً، مع بقاء الباقي كما هو.
+
+    يعيد {"key", "value" (أو None)، "better": "higher"|"lower"، "status"}:
+      status = "threshold" (وُجد الحد)، "always" (موجب في كل النطاق)، "never" (لا يصبح موجباً في النطاق).
+    """
+    lo, hi = _bounds(p, key)
+
+    def npv(v: float) -> float:
+        return run_model(replace(p, **{key: v}))["metrics"]["npv_tv"]
+
+    a, b = npv(lo), npv(hi)
+    better = "higher" if b >= a else "lower"
+    if min(a, b) > 0:
+        return {"key": key, "value": None, "better": better, "status": "always"}
+    if max(a, b) <= 0:
+        return {"key": key, "value": None, "better": better, "status": "never"}
+    # أول تغيّر في الإشارة على شبكة منتظمة، ثم تنصيف
+    prev_v, prev_n = lo, a
+    for k in range(1, steps + 1):
+        v = lo + (hi - lo) * k / steps
+        n = npv(v)
+        if prev_n * n <= 0:
+            x0, x1, n0 = prev_v, v, prev_n
+            for _ in range(50):
+                mid = (x0 + x1) / 2
+                nm = npv(mid)
+                if n0 * nm <= 0:
+                    x1 = mid
+                else:
+                    x0, n0 = mid, nm
+            return {"key": key, "value": (x0 + x1) / 2, "better": better, "status": "threshold"}
+        prev_v, prev_n = v, n
+    return {"key": key, "value": None, "better": better, "status": "never"}
+
+
 def payback_text(m: Dict[str, Any]) -> str:
     """نص فترة الاسترداد: داخل الأفق رقم محسوب، وبعده تقدير موسوم، وإلا «لا يُسترد»."""
     pb, est = m.get("payback"), m.get("payback_est")

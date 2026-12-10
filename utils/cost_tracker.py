@@ -27,6 +27,8 @@ class CostTracker:
     perplexity_calls: int = 0
     exa_calls: int = 0
     serpapi_calls: int = 0
+    xai_search_calls: int = 0
+    xai_posts: int = 0
     llama_pages: int = 0
     llm_in: int = 0
     llm_out: int = 0
@@ -46,6 +48,11 @@ class CostTracker:
 
     def add_serpapi(self, calls: int = 1) -> None:
         self.serpapi_calls += int(calls)
+
+    def add_xai_search(self, calls: int = 1, posts: int = 0) -> None:
+        """بحث Grok في منشورات X: يُحسب بعدد المنشورات المجلوبة (والتوكنز تُسجل مع النموذج)."""
+        self.xai_search_calls += int(calls)
+        self.xai_posts += int(posts)
 
     def add_perplexity(self, calls: int = 1) -> None:
         self.perplexity_calls += calls
@@ -93,6 +100,7 @@ class CostTracker:
             "tavily": self.tavily_credits * p.get("tavily_usd_per_credit", 0.008),
             "exa": self.exa_calls * p.get("exa_usd_per_call", 0.007),
             "serpapi": self.serpapi_calls * p.get("serpapi_usd_per_call", 0.0),
+            "xai_search": self.xai_posts * p.get("xai_usd_per_post", 0.005),
             "perplexity": self.perplexity_calls * p.get("perplexity_usd_per_call", 0.005),
             "llamaparse": self.llama_pages * p.get("llama_usd_per_page", 0.003),
             "llm": sum(self.llm_cost_by_model().values()),
@@ -115,7 +123,8 @@ class CostTracker:
             "",
             f"• Tavily: {self.tavily_calls} طلب / {self.tavily_credits:g} كريدت",
             f"• Exa: {self.exa_calls} طلب",
-            f"• SerpApi (خرائط Google): {self.serpapi_calls} طلب",
+            f"• SerpApi (خرائط Google والتسوق والمنصات): {self.serpapi_calls} طلب",
+            f"• Grok (بحث X): {self.xai_search_calls} طلب / {self.xai_posts} منشور",
             f"• Perplexity: {self.perplexity_calls} طلب",
             f"• LlamaParse: {self.llama_pages} صفحة",
             f"• LLM Tokens: {self.llm_in + self.llm_out:,} توكن",

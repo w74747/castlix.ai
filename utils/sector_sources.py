@@ -165,9 +165,23 @@ OFFICIAL_DOMAINS = {"fao.org", "oecd.org", "agri-outlook.org", "usda.gov", "amis
                     "irena.org", "usgs.gov", "unido.org", "ilo.org", "oecd.ai"}
 
 
+def _all_official() -> set:
+    """النطاقات الرسمية كلها: المنظمات الدولية، وجهات الإحصاء والبنوك المركزية لكل دولة، وجهات تنظيم المرافق،
+    وبوابات البيانات الوطنية."""
+    from utils.country_data import CENTRAL_BANKS, GLOBAL_DOMAINS, OFFICIAL_DOMAINS as COUNTRY_DOMAINS
+    from utils.opex_sources import ODS_PORTALS, UTILITY_DOMAINS
+    out = set(OFFICIAL_DOMAINS) | set(GLOBAL_DOMAINS) | set(CENTRAL_BANKS.values())
+    for lst in list(COUNTRY_DOMAINS.values()) + list(UTILITY_DOMAINS.values()):
+        out |= set(lst)
+    for lst in ODS_PORTALS.values():
+        out |= {u.split("//")[-1].removeprefix("www.") for u in lst}
+    return out
+
+
 def is_official(url: str) -> bool:
     host = url.split("/")[2].lower() if "://" in url else ""
-    return host.endswith(".gov") or any(host == d or host.endswith("." + d) for d in OFFICIAL_DOMAINS)
+    return (host.endswith(".gov") or ".gov." in host
+            or any(host == d or host.endswith("." + d) for d in _all_official()))
 
 
 # القطاعات التي يُضاف لها فصل «فرص التصنيع التحويلي من المواد الخام المحلية»

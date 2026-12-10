@@ -3,6 +3,7 @@ agents/market.py — وكيل أبحاث السوق لمشروع جديد (مس�
 
 يعتمد على Tavily API للبحث الحي و LLM Gateway لصياغة التقرير التسويقي المنظم.
 """
+import datetime as _dt
 import logging
 import os
 from typing import Any, Dict, List, Optional
@@ -38,6 +39,33 @@ SYSTEM_PROMPT = """أنت محلل بيانات سوق في منصة Castlix.
 5. إذا لم تجد رقماً لمحور ما فاكتب صراحة "لا تتوفر بيانات منشورة؛ يتطلب تحققاً ميدانياً".
 6. قدّم المصادر الرسمية (حكومية، بنوك مركزية، منظمات دولية) على غيرها عند التعارض.
 """
+
+
+# محاور البحث التي تُقيَّد بالنتائج الحديثة (أسعار وتكاليف): الأقدم منها لا يصلح أساساً لرقم سعر
+FRESH_TOPICS = {"pricing", "cost_structure"}
+
+# أسئلة البحث الموجّه لكل فرضية ناقصة (جولة سد الفجوات)
+GAP_QUERIES: Dict[str, List[str]] = {
+    "price": ["{idea} wholesale price {country} {year}", "سعر {idea} بالجملة {country} {year}"],
+    "var_cost": ["{idea} production cost per unit raw material energy packaging", "تكلفة إنتاج {idea} للوحدة"],
+    "capacity": ["{idea} plant typical production capacity tons per day", "الطاقة الإنتاجية لمصنع {idea}"],
+    "util_y1": ["{idea} plant capacity utilization rate first year", "{idea} industry capacity utilization {country}"],
+    "util_step": ["{idea} industry capacity utilization ramp-up years"],
+    "fixed_opex": ["{country} industrial electricity tariff per kWh {year}", "{country} average monthly wage factory worker {year}",
+                   "إيجار مستودع صناعي للمتر المربع {country} {year}"],
+    "nwc_pct": ["{idea} industry inventory days receivable days working capital"],
+    "capex": ["{idea} plant setup cost investment {country}"],
+    "price_growth": ["{idea} price trend forecast {year}"],
+}
+
+
+def fresh_since(today: Optional[_dt.date] = None) -> str:
+    """تاريخ بداية نافذة الحداثة للأسعار (YYYY-MM-DD)."""
+    t = today or _dt.date.today()
+    try:
+        return t.replace(year=t.year - config.PRICE_MAX_AGE_YEARS).isoformat()
+    except ValueError:   # 29 فبراير
+        return t.replace(year=t.year - config.PRICE_MAX_AGE_YEARS, day=28).isoformat()
 
 
 class MarketResearchAgent:
@@ -138,14 +166,18 @@ class MarketResearchAgent:
     def can_search(self) -> bool:
         return bool(self.tavily or self.exa_key)
 
-    def _exa_search(self, query: str, include_domains: Optional[List[str]] = None, tracker=None) -> List[Dict[str, str]]:
-        """بحث Exa (بحث دلالي بنتائج أحدث ونص الصفحة)، يُضاف لنتائج Tavily عند ضبط EXA_API_KEY."""
+    def _exa_search(self, query: str, include_domains: Optional[List[str]] = None, tracker=None,
+                    fresh: bool = False) -> List[Dict[str, str]]:
+        """بحث Exa (بحث دلالي بنتائج أحدث ونص الصفحة)، يُضاف لنتائج Tavily عند ضبط EXA_API_KEY.
+        fresh: نتائج منشورة خلال PRICE_MAX_AGE_YEARS فقط (لأسئلة الأسعار والتكاليف)."""
         if not self.exa_key:
             return []
         body: Dict[str, Any] = {"query": query, "numResults": 5, "type": "auto",
                                 "contents": {"text": {"maxCharacters": 1500}}}
         if include_domains:
             body["includeDomains"] = include_domains
+        if fresh:
+            body["startPublishedDate"] = fresh_since() + "T00:00:00.000Z"
 
         def fetch() -> List[Dict[str, str]]:
             if tracker and hasattr(tracker, "add_exa"):
@@ -173,19 +205,22 @@ class MarketResearchAgent:
 
         return data_cache.cached("exa", body, 3 * data_cache.DAY, fetch) or []
 
-    def _execute_search(self, query: str, tracker=None, include_domains: Optional[List[str]] = None) -> Dict[str, Any]:
-        """بحث Tavily ثم Exa (إن ضُبط) مع دمج النتائج بلا تكرار روابط. النتائج مخزنة مؤقتاً 3 أيام."""
-        tav = self._tavily_search(query, tracker, include_domains)["results"]
+    def _execute_search(self, query: str, tracker=None, include_domains: Optional[List[str]] = None,
+                        fresh: bool = False) -> Dict[str, Any]:
+        """بحث Tavily ثم Exa (إن ضُبط) مع دمج النتائج بلا تكرار روابط. النتائج مخزنة مؤقتاً 3 أيام.
+        fresh: لأسئلة الأسعار والتكاليف، نتائج منشورة خلال PRICE_MAX_AGE_YEARS فقط."""
+        tav = self._tavily_search(query, tracker, include_domains, fresh=fresh)["results"]
         seen = {r["url"] for r in tav}
-        extra = [r for r in self._exa_search(query, include_domains, tracker) if r["url"] not in seen]
+        extra = [r for r in self._exa_search(query, include_domains, tracker, fresh=fresh) if r["url"] not in seen]
         return {"results": tav + extra}
 
-    def _tavily_search(self, query: str, tracker=None, include_domains: Optional[List[str]] = None) -> Dict[str, Any]:
+    def _tavily_search(self, query: str, tracker=None, include_domains: Optional[List[str]] = None,
+                       fresh: bool = False) -> Dict[str, Any]:
         """تنفيذ بحث عبر Tavily مع معالجة الأخطاء وتسجيل التكلفة."""
         if not self.tavily:
             return {"results": []}
         include_domains = include_domains or (config.MARKET_INCLUDE_DOMAINS or None)
-        key = [query, config.MARKET_SEARCH_DEPTH, include_domains]
+        key = [query, config.MARKET_SEARCH_DEPTH, include_domains] + ([fresh_since()] if fresh else [])
         hit = data_cache.get("tavily", key)
         if hit is not None:
             return hit
@@ -194,11 +229,13 @@ class MarketResearchAgent:
             depth = config.MARKET_SEARCH_DEPTH
             include_domains = include_domains or (config.MARKET_INCLUDE_DOMAINS or None)
 
+            kw: Dict[str, Any] = {"start_date": fresh_since()} if fresh else {}
             res = self.tavily.search(
                 query=query,
                 search_depth=depth,
                 include_domains=include_domains,
                 max_results=5,
+                **kw,
             )
 
             # احتساب الكريدتس بحسب عمق البحث (advanced = 2, basic = 1)
@@ -253,11 +290,138 @@ class MarketResearchAgent:
         seen = {f["url"] for f in existing}
         out: List[Dict[str, Any]] = []
         for it in items:
-            for r in self._execute_search(it["query"], tracker=tracker, include_domains=it.get("domains"))["results"]:
+            for r in self._execute_search(it["query"], tracker=tracker, include_domains=it.get("domains"),
+                                          fresh=bool(it.get("fresh")))["results"]:
                 if r["url"] in seen:
                     continue
                 seen.add(r["url"])
                 out.append({**r, "topic": "sector", "official": is_official(r["url"])})
+        return out
+
+    def shopping_prices(self, query: str, tracker=None, limit: int = 6) -> List[Dict[str, Any]]:
+        """أسعار معروضة فعلاً للبيع من Google Shopping عبر SerpApi: السعر والبائع والرابط. مخزنة 7 أيام."""
+        key = config.SERPAPI_API_KEY
+        if not key or os.getenv("CASTLIX_OFFLINE") == "1":
+            return []
+        params = {"engine": "google_shopping", "q": query[:200], "hl": "en", "gl": "us"}
+
+        def fetch() -> List[Dict[str, Any]]:
+            if tracker and hasattr(tracker, "add_serpapi"):
+                tracker.add_serpapi(1)
+            try:
+                r = requests.get(SERPAPI_URL, params={**params, "api_key": key}, timeout=40)
+                r.raise_for_status()
+                data = r.json()
+            except (requests.RequestException, ValueError) as exc:
+                logger.error("خطأ أثناء بحث Google Shopping عن «%s»: %s", query[:40], exc)
+                resp = getattr(exc, "response", None)
+                balance.check_error("serpapi", f"{exc} {resp.text[:200] if resp is not None else ''}",
+                                    resp.status_code if resp is not None else None)
+                return []
+            if data.get("error"):
+                balance.check_error("serpapi", data["error"])
+                return []
+            today = _dt.date.today().isoformat()
+            out = []
+            for x in (data.get("shopping_results") or [])[:limit]:
+                link = x.get("product_link") or x.get("link") or ""
+                price = x.get("price") or (f"${x['extracted_price']:,.2f}" if x.get("extracted_price") else "")
+                if not link or not price:
+                    continue
+                out.append({"url": link, "title": fix_mojibake(str(x.get("title") or ""))[:150],
+                            "content": f"{x.get('title', '')}: price {price} from {x.get('source') or 'seller'} "
+                                       f"(Google Shopping listing, retrieved {today}).",
+                            "engine": "serpapi_shopping", "topic": "capex_shopping", "published_date": today})
+            return out
+
+        return data_cache.cached("serpapi_shopping", params, 7 * data_cache.DAY, fetch) or []
+
+    def deep_read(self, urls: List[str], query: str = "", tracker=None) -> Dict[str, str]:
+        """قراءة الصفحات كاملة (Tavily Extract) بدل المقتطف القصير: يعيد {الرابط: النص المتعلق بالسؤال}.
+        يُستخدم لصفحات يستشهد بها Grok (فلا نعتمد على ملخصه) ولأهم نتائج جولة سد الفجوات."""
+        urls = [u for u in dict.fromkeys(urls) if u.startswith("http")][:10]
+        if not urls or not self.tavily:
+            return {}
+        key = [urls, query]
+        hit = data_cache.get("tavily_extract", key)
+        if hit is not None:
+            return hit
+        try:
+            kw: Dict[str, Any] = {"query": query, "chunks_per_source": 3} if query else {}
+            res = self.tavily.extract(urls=urls, **kw)
+            if tracker and hasattr(tracker, "add_tavily"):
+                tracker.add_tavily(credits=max(1.0, len(urls) / 5), calls=1)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("تعذرت قراءة الصفحات كاملة: %s", exc)
+            return {}
+        out = {r["url"]: str(r.get("raw_content") or "")[:4000]
+               for r in (res or {}).get("results") or [] if r.get("url") and r.get("raw_content")}
+        if out:
+            data_cache.put("tavily_extract", key, out, 7 * data_cache.DAY)
+        return out
+
+    def social_research(self, project_idea: str, location: str, tracker=None) -> List[Dict[str, Any]]:
+        """وسائل التواصل: منشورات X مباشرة، وصفحات الويب التي استشهد بها Grok تُقرأ من مصدرها الأصلي."""
+        from utils.social_search import social_findings
+        found = social_findings(project_idea, location, tracker)
+        return self._resolve_reads(found, project_idea, tracker)
+
+    def _resolve_reads(self, found: List[Dict[str, Any]], query: str, tracker=None) -> List[Dict[str, Any]]:
+        """مقتطفات needs_read (روابط استشهد بها Grok): نص الصفحة الأصلي بدل ملخص النموذج، وإلا تُحذف."""
+        need = [f["url"] for f in found if f.get("needs_read")]
+        pages = self.deep_read(need, query, tracker) if need else {}
+        out = []
+        for f in found:
+            if f.get("needs_read"):
+                text = pages.get(f["url"])
+                if not text:
+                    continue
+                f = {**f, "content": text[:2500], "needs_read": False, "engine": "grok+read"}
+            out.append(f)
+        return out
+
+    def gap_search(self, missing: List[str], project_idea: str, location: str,
+                   existing: List[Dict[str, Any]], tracker=None) -> List[Dict[str, Any]]:
+        """جولة سد الفجوات: لكل فرضية «غير متوفرة» بحث موجّه حديث، ثم قراءة أهم الصفحات كاملة،
+        ثم سؤال Grok (X والويب). يعيد المقتطفات الجديدة فقط."""
+        from utils.country_data import COUNTRY_EN, resolve_country
+        from utils.social_search import grok_search
+        c = resolve_country(location) or {}
+        country = COUNTRY_EN.get(c.get("iso3", ""), location)
+        idea = " ".join((project_idea or "").split()[:6])
+        year = _dt.date.today().year
+        seen = {f.get("url") for f in existing}
+        out: List[Dict[str, Any]] = []
+        for key in missing:
+            for tmpl in GAP_QUERIES.get(key, [])[:2]:
+                q = tmpl.format(idea=idea, country=country, year=year)
+                fresh = key in ("price", "var_cost", "fixed_opex", "capex")
+                for r in self._execute_search(q, tracker=tracker, fresh=fresh)["results"][:3]:
+                    if r["url"] in seen:
+                        continue
+                    seen.add(r["url"])
+                    out.append({**r, "topic": f"gap:{key}"})
+        # قراءة الصفحات كاملة: الرقم كثيراً ما يكون خارج المقتطف القصير
+        pages = self.deep_read([f["url"] for f in out], f"{idea} {' '.join(missing)} price cost rate", tracker)
+        for f in out:
+            if pages.get(f["url"]):
+                f["content"] = pages[f["url"]][:2500]
+        # Grok: سؤال واحد عن كل الأرقام الناقصة
+        labels = {"price": "سعر البيع", "var_cost": "تكلفة الإنتاج للوحدة", "capacity": "الطاقة الإنتاجية النموذجية",
+                  "util_y1": "نسبة استغلال الطاقة", "fixed_opex": "الأجور وتعرفة الكهرباء وإيجار المقر",
+                  "nwc_pct": "أيام المخزون والتحصيل", "capex": "تكلفة إنشاء المشروع"}
+        asked = "، ".join(labels.get(k, k) for k in missing)
+        try:
+            grok = grok_search(f"{asked} لمشروع {idea} في {location}", tracker)
+            for f in self._resolve_reads(grok, idea, tracker):
+                if f["url"] not in seen:
+                    seen.add(f["url"])
+                    out.append({**f, "topic": "gap:grok", "official": False})
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("تعذر سؤال Grok في جولة سد الفجوات: %s", exc)
+        from utils.sector_sources import is_official
+        for f in out:
+            f["official"] = bool(f.get("official")) or is_official(f["url"])
         return out
 
     def conduct_research(
@@ -293,9 +457,10 @@ class MarketResearchAgent:
 
         # 1. جولات البحث العامة عبر المحاور
         for q_item in queries:
-            _collect(q_item["topic"], self._execute_search(q_item["en"], tracker=tracker))
+            fresh = q_item["topic"] in FRESH_TOPICS
+            _collect(q_item["topic"], self._execute_search(q_item["en"], tracker=tracker, fresh=fresh))
             if config.MARKET_BILINGUAL:
-                _collect(q_item["topic"], self._execute_search(q_item["ar"], tracker=tracker))
+                _collect(q_item["topic"], self._execute_search(q_item["ar"], tracker=tracker, fresh=fresh))
 
         # 1-ب. جولة المصادر الرسمية: الجهات الحكومية للدولة والمنظمات الدولية
         country = resolve_country(location)
@@ -315,13 +480,23 @@ class MarketResearchAgent:
         except Exception as exc:  # noqa: BLE001
             logger.error("تعذر جلب المنافسين المحليين: %s", exc)
 
+        # 1-د. وسائل التواصل الاجتماعي: Grok (منشورات X والويب) وSerpApi (إنستغرام وتيك توك وفيسبوك...)
+        try:
+            for r in self.social_research(project_idea, location, tracker):
+                if r["url"] not in seen_urls:
+                    seen_urls.add(r["url"])
+                    findings.append(r)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("تعذر البحث في وسائل التواصل: %s", exc)
+
         official_set = set(official)
         for f in findings:
             host = f["url"].split("/")[2] if "://" in f["url"] else ""
             f["official"] = any(host == d or host.endswith("." + d) for d in official_set) or host.endswith(".gov")
 
         combined_text = "\n\n".join(
-            f"[{i}] ({f['topic']}{' | رسمي' if f['official'] else ''}) {f['title']} — {f['url']}\n{f['content']}"
+            f"[{i}] ({f['topic']}{' | رسمي' if f['official'] else ''}{' | تواصل اجتماعي' if f.get('social') else ''}) "
+            f"{f['title']} — {f['url']}\n{f['content']}"
             for i, f in enumerate(findings, 1)
         ).strip()
 

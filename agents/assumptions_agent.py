@@ -4,8 +4,11 @@ assumptions_agent.py — وكيل استخراج الفرضيات: يحوّل ن
 المبدأ: لا رقم بلا مصدر.
   * كل فرضية تشغيلية (السعر، التكلفة المتغيرة، الطاقة، الاستغلال، المصروفات الثابتة...)
     تُستخرج من المقتطفات المرقمة التي جمعها وكيل السوق، مع رقم المقتطف الذي جاءت منه.
-  * إن استند الرقم إلى مصدر رسمي ← ثقة High، إلى مصدر غير رسمي ← Medium،
-    وإن كان تقديراً تحليلياً بلا مصدر ← Low مع ذكر المنطق صراحة في سجل الفرضيات.
+  * إن استند الرقم إلى مصدر رسمي ← ثقة High، إلى مصدر غير رسمي ← Medium، ومصدران مستقلان متقاربان ← High.
+  * وضع الصرامة (STRICT_SOURCING، الافتراضي): الرقم بلا مصدر لا يُقدَّر، بل يُرفض ويُكتب «غير متوفر»،
+    ويحسب النموذج المالي بدلاً منه حد الجدوى (القيمة التي يصبح عندها صافي القيمة الحالية صفراً).
+  * لكل رقم بطاقة مصدر: الجهة والرابط وتاريخ النشر والاطلاع والجملة الأصلية التي ورد فيها (utils/sourcing).
+  * مصدر السعر الأقدم من PRICE_MAX_AGE_YEARS يُرفض، ومنشورات وسائل التواصل مؤشر غير رسمي بثقة منخفضة.
   * فرضيات الاقتصاد الكلي (التضخم، الفائدة، الضريبة) تأتي من utils/country_data (البنك الدولي).
   * يُرفض أي رقم يفشل فحوص المعقولية، فيبقى الافتراض الافتراضي بثقة Low.
 """
@@ -16,6 +19,8 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+import config
+from utils import sourcing
 from utils.country_data import macro_overrides
 from utils.llm_gateway import LLMGateway, ask_json
 
@@ -33,16 +38,30 @@ SPEC: Dict[str, Dict[str, Any]] = {
     "price_growth": {"lo": -0.1, "hi": 0.3,  "direction": +1, "label": "نمو السعر السنوي"},
     "nwc_pct":      {"lo": 0.0,  "hi": 0.6,  "direction": -1, "label": "رأس المال العامل كنسبة من الإيراد"},
     "capex":        {"lo": 1e3,  "hi": 1e11, "direction": -1, "label": "النفقات الرأسمالية (دولار)"},
+    "interest":     {"lo": 0.0,  "hi": 0.6,  "direction": -1, "label": "سعر الفائدة على الدين"},
 }
+# الفرضيات التي تُبحث لها جولة سد فجوات إن بقيت «غير متوفرة» بعد الاستخراج الأول
+GAP_KEYS = ("price", "var_cost", "capacity", "util_y1", "util_step", "fixed_opex", "nwc_pct")
 
 SYSTEM_PROMPT = """أنت محلل مالي أول تعدّ فرضيات جدول البيانات المالية لمشروع.
 ستصلك مقتطفات بحث مرقمة [n] مع روابطها. مهمتك استخراج الفرضيات التشغيلية للمشروع بالدولار الأمريكي.
 
 قواعد صارمة:
-1. لكل فرضية: base و down (سيناريو متشائم) و up (متفائل)، و source_ref = رقم المقتطف الذي أُخذ منه الرقم أو اشتُق منه مباشرة.
-2. إذا لم يوجد رقم في المقتطفات، يجوز التقدير التحليلي من معايير القطاع، لكن اجعل source_ref = null واشرح المنطق في rationale.
-3. لا تنسب رقماً إلى مقتطف لا يحتويه. لا تخترع روابط.
-4. حوّل كل العملات إلى دولار أمريكي واذكر سعر التحويل في rationale.
+1. لكل فرضية: base و down (سيناريو متشائم) و up (متفائل)، و source_ref = رقم المقتطف الذي أُخذ منه الرقم أو اشتُق منه مباشرة،
+   و quote = الجملة الأصلية من ذلك المقتطف التي ورد فيها الرقم (أو الأرقام التي اشتُق منها) منسوخة حرفياً كما هي.
+2. لا تقدّر أي رقم من معرفتك أو من «معايير القطاع». إذا لم يوجد رقم في المقتطفات فاحذف المفتاح من assumptions،
+   وأضفه إلى missing مع سبب مختصر. «غير متوفر» إجابة صحيحة ومقبولة، والرقم المخترع خطأ جسيم.
+3. لا تنسب رقماً إلى مقتطف لا يحتويه. لا تخترع روابط ولا جملاً.
+4. حوّل كل العملات إلى دولار أمريكي بأسعار الصرف المعطاة فقط (إن أُعطيت)، واذكر سعر التحويل في rationale.
+4-ب. تحقق متقاطع: إن وجدت الرقم نفسه (للكمية نفسها وبالوحدة نفسها) في مقتطف ثانٍ من موقع مختلف، فضع alt_ref = رقمه
+   و alt_value = قيمته بعد التحويل إلى وحدة الفرضية نفسها. لا تضع مقتطفاً من الموقع نفسه.
+4-ج. المقتطفات الموسومة «(تواصل اجتماعي)» منشورات أفراد: مؤشر على الأسعار والطلب، ولا تكفي وحدها لرقم إن وُجد غيرها.
+4-د. لا تأخذ سعراً أو تكلفة من مقتطف موسوم «(قديم)» إن وُجد مقتطف أحدث للرقم نفسه.
+4-و. interest: سعر الفائدة السنوي على قروض الشركات من مقتطفات البنك المركزي أو جهة رسمية فقط (سعر الإقراض، وإلا
+   السعر الرسمي للبنك المركزي مع ذكر أنه حد أدنى في rationale). احذفه إن لم يوجد.
+4-هـ. المصروفات الثابتة: ابنِها في fixed_breakdown بنداً بنداً (الرواتب = عدد العاملين في كل فئة × الأجر الشهري × 12 من
+   مقتطف الأجور، الإيجار، الكهرباء والمياه = الاستهلاك × التعرفة من مقتطفها، الصيانة والتأمين إن وُجد لهما مصدر)،
+   لكل بند amount بالدولار سنوياً و source_ref و quote. عدد العاملين والاستهلاك من تصميم المشروع، فاذكره في rationale.
 5. عرّف "الوحدة" بوضوح في unit (مثل: طن، وجبة، اشتراك شهري، غرفة/ليلة) واجعل السعر والتكلفة والطاقة بنفس الوحدة.
 6. اجعل الطاقة الإنتاجية متسقة مع حجم رأس المال المعطى.
 7. أرقام العميل (إن وُجدت) لها الأولوية على البحث: استخدمها كما هي بعد تحويل الوحدة إن لزم، واجعل source_ref = "client". والمقتطفات الموسومة «(ملف من العميل)» من ملفات صاحب المشروع: لها الأولوية نفسها، واجعل source_ref رقم ذلك المقتطف.
@@ -68,14 +87,29 @@ SYSTEM_PROMPT = """أنت محلل مالي أول تعدّ فرضيات جدو�
   "product_mix": [{"product": "اسم المنتج", "share": 0.6, "price": 0, "var_cost": 0, "source_ref": null, "rationale": ""}],
   "raw_material": {"name": "اسم المادة الخام", "price": 0, "source_ref": null, "input_per_unit": 0,
                    "other_var_cost": 0, "other_source_ref": null, "rationale": ""},
+  "fixed_breakdown": [{"item": "رواتب 6 عمال إنتاج", "amount": 0, "source_ref": null, "quote": "", "rationale": ""}],
+  "missing": [{"key": "util_y1", "why": "لا يوجد في المقتطفات رقم منشور لنسبة الاستغلال"}],
   "assumptions": {
-    "price":        {"base": 0, "down": 0, "up": 0, "source_ref": null, "rationale": ""},
+    "price":        {"base": 0, "down": 0, "up": 0, "source_ref": null, "quote": "", "alt_ref": null, "alt_value": null, "rationale": ""},
     "var_cost":     {...}, "capacity": {...}, "util_y1": {...}, "util_step": {...},
-    "fixed_opex":   {...}, "price_growth": {...}, "nwc_pct": {...}, "capex": {...}
+    "fixed_opex":   {...}, "price_growth": {...}, "nwc_pct": {...}, "capex": {...}, "interest": {...}
   }
 }
-النسب المئوية تُكتب كسور عشرية (0.55 وليس 55). احذف أي مفتاح لا تستطيع تقديره بمنطق سليم.
+النسب المئوية تُكتب كسور عشرية (0.55 وليس 55). احذف أي مفتاح لا تجد له رقماً في المقتطفات واذكره في missing.
 اجعل product_mix قائمة فارغة إن كان للمشروع منتج واحد، واحذف raw_material إن لم يكن للمشروع مادة خام رئيسية (الخدمات مثلاً)."""
+
+
+_LEGACY_RULE2 = ("2. إذا لم يوجد رقم في المقتطفات، يجوز التقدير التحليلي من معايير القطاع، لكن اجعل source_ref = null "
+                 "واشرح المنطق في rationale.")
+
+
+def system_prompt() -> str:
+    """تعليمات الاستخراج: الصارمة (الافتراضي) تمنع التقدير، وغير الصارمة تسمح به موسوماً بثقة منخفضة."""
+    if config.STRICT_SOURCING:
+        return SYSTEM_PROMPT
+    start = SYSTEM_PROMPT.index("2. لا تقدّر")
+    end = SYSTEM_PROMPT.index("3. لا تنسب")
+    return SYSTEM_PROMPT[:start] + _LEGACY_RULE2 + "\n" + SYSTEM_PROMPT[end:]
 
 
 def _parse_json(raw: str) -> Dict[str, Any]:
@@ -130,26 +164,75 @@ def validate_assumptions(
         ref = item.get("source_ref")
         rationale = str(item.get("rationale") or "").strip()[:300]
         src_idx = int(ref) if isinstance(ref, (int, float)) or (isinstance(ref, str) and ref.isdigit()) else None
+        evidence = None
+        cross = None
         if client_figures and str(ref).strip().lower() == "client":
             confidence = "High"
             source = f"مدخل العميل: {client_figures[:200]}" + (f" | {rationale}" if rationale else "")
         elif src_idx is not None and 1 <= src_idx <= len(findings):
             f = findings[src_idx - 1]
+            if key in sourcing.PRICE_KEYS and not f.get("client") and not sourcing.price_fresh(f):
+                warnings.append(f"{spec['label']}: مصدره [{src_idx}] أقدم من {config.PRICE_MAX_AGE_YEARS} سنتين، "
+                                "فلم يُعتمد رقمه" + ("؛ الرقم «غير متوفر»." if config.STRICT_SOURCING else "."))
+                if config.STRICT_SOURCING:
+                    continue
             # ملف رفعه العميل عن مشروعه بيانات مقدّمة منه: تُعتمد بثقة مرتفعة كمدخلاته المباشرة
             confidence = "High" if f.get("official") or f.get("client") else "Medium"
+            if sourcing.is_social(f) and not f.get("client"):
+                confidence = "Low"   # منشور فرد على وسائل التواصل: مؤشر لا يكفي وحده
             source = f"[{src_idx}] {f.get('title', '')[:80]}" + (f" — {f['url']}" if f.get("url") else "")
             if rationale:
                 source += f" | {rationale}"
+            quote = str(item.get("quote") or "").strip()
+            content = f.get("content") or ""
+            if not (quote and sourcing.quote_in(quote, content)):
+                quote = sourcing.find_quote(base, content) or ""
+            evidence = sourcing.evidence(f, quote)
+            source += f" | {sourcing.evidence_text(evidence)}"
+            cross = _cross(item, src_idx, base, findings)
+            if cross:
+                if cross["status"] == "agree":
+                    if confidence == "Medium":
+                        confidence = "High"
+                    source += f" | تحقق متقاطع: يؤكده [{cross['ref']}] بفرق {cross['gap']:.0%}"
+                else:
+                    if confidence == "High" and not f.get("client"):
+                        confidence = "Medium"
+                    source += (f" | تحقق متقاطع: [{cross['ref']}] يذكر {cross['value']:,.4g} بفرق {cross['gap']:.0%}، "
+                               "فوُسّع نطاق السيناريوهات ليشمله")
+                    if spec["direction"] > 0:
+                        down, up = min(down, cross["value"]), max(up, cross["value"])
+                    else:
+                        down, up = max(down, cross["value"]), min(up, cross["value"])
         else:
+            if config.STRICT_SOURCING:
+                why = f"أُحيل لمصدر غير موجود ({ref})" if ref not in (None, "", "null") else "لا مصدر منشور له"
+                warnings.append(f"{spec['label']}: {sourcing.MISSING} ({why})، فلم يُقدَّر.")
+                continue
             if ref not in (None, "", "null"):
                 warnings.append(f"{spec['label']}: أُحيل لمصدر غير موجود ({ref})، فعومل كتقدير تحليلي.")
             confidence = "Low"
             source = f"تقدير تحليلي (بلا مصدر منشور): {rationale or 'معايير القطاع'}"
 
         ov: Dict[str, Any] = {"base": base, "down": down, "up": up, "source": source, "confidence": confidence}
+        if evidence:
+            ov["evidence"] = evidence
+        if cross:
+            ov["cross_check"] = cross
         if key in ("price", "var_cost", "capacity"):
             ov["unit"] = {"price": f"USD/{unit}", "var_cost": f"USD/{unit}", "capacity": f"{unit}/سنة"}[key]
         out[key] = ov
+
+    # المصروفات الثابتة بنداً بنداً: المجموع من البنود الموثقة فقط
+    fx_ov, fx_warn = parse_fixed_breakdown(data.get("fixed_breakdown"), findings)
+    warnings += fx_warn
+    if fx_ov:
+        out["fixed_opex"] = fx_ov
+
+    # ما أعلن النموذج أنه غير متوفر
+    for m in data.get("missing") or []:
+        if isinstance(m, dict) and m.get("key") in SPEC and m["key"] not in out:
+            warnings.append(f"{SPEC[m['key']]['label']}: {sourcing.MISSING} — {str(m.get('why') or '')[:160]}")
 
     # مزيج المنتجات: السعر والتكلفة المرجحان يُحسبان هنا بقاعدة ثابتة ويحلان محل قيمتي النموذج اللغوي
     mix, mix_warn = parse_product_mix(data.get("product_mix"), findings)
@@ -183,6 +266,71 @@ def validate_assumptions(
     return out, warnings, unit
 
 
+def _cross(item: Dict[str, Any], ref: int, base: float, findings: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """التحقق المتقاطع: مقتطف ثانٍ من موقع مختلف يذكر القيمة البديلة حرفياً (أو صيغتها المئوية)."""
+    from agents.verifier import literal_match
+    alt = sourcing.ref_index(item.get("alt_ref"), len(findings))
+    val = _num(item.get("alt_value"))
+    if not alt or alt == ref or val is None or val <= 0:
+        return None
+    f1, f2 = findings[ref - 1], findings[alt - 1]
+    if not sourcing.independent(f1, f2) or not literal_match(val, f2.get("content") or ""):
+        return None
+    status, gap = sourcing.cross_check(base, val)
+    return {"ref": alt, "value": val, "status": status, "gap": gap, "url": f2.get("url"),
+            "quote": sourcing.find_quote(val, f2.get("content") or "")}
+
+
+def parse_fixed_breakdown(raw: Any, findings: List[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], List[str]]:
+    """المصروفات الثابتة من بنودها: يُجمع ما له مصدر (أو مدخل عميل)، وما لا مصدر له «غير متوفر» يُذكر ولا يُجمع
+    في وضع الصرامة. يعيد (فرضية fixed_opex أو None، ملاحظات)."""
+    if not isinstance(raw, list) or not raw:
+        return None, []
+    lines: List[Dict[str, Any]] = []
+    missing: List[str] = []
+    for it in raw[:12]:
+        if not isinstance(it, dict) or not str(it.get("item") or "").strip():
+            continue
+        amt = _num(it.get("amount"))
+        if amt is None or amt <= 0:
+            continue
+        name = str(it["item"]).strip()[:80]
+        n = sourcing.ref_index(it.get("source_ref"), len(findings))
+        client = str(it.get("source_ref") or "").strip().lower() == "client"
+        if not n and not client:
+            missing.append(name)
+            if config.STRICT_SOURCING:
+                continue
+        ev = None
+        if n:
+            f = findings[n - 1]
+            quote = str(it.get("quote") or "").strip()
+            if not (quote and sourcing.quote_in(quote, f.get("content") or "")):
+                quote = ""
+            ev = sourcing.evidence(f, quote)
+        lines.append({"item": name, "amount": amt, "ref": n, "client": client,
+                      "official": bool(n and findings[n - 1].get("official")), "evidence": ev,
+                      "rationale": str(it.get("rationale") or "").strip()[:200]})
+    warns: List[str] = []
+    if missing:
+        warns.append("المصروفات الثابتة: بنود بلا مصدر منشور (" + "، ".join(missing) + ") "
+                     + (f"{sourcing.MISSING}، فلم تُجمع؛ أضف أرقامها من عروض أسعار أو من العميل."
+                        if config.STRICT_SOURCING else "أُدرجت بثقة منخفضة."))
+    if not lines:
+        return None, warns
+    total = sum(x["amount"] for x in lines)
+    sourced = [x for x in lines if x["ref"] or x["client"]]
+    conf = "High" if sourced and all(x["official"] or x["client"] for x in lines) else (
+        "Medium" if len(sourced) == len(lines) else "Low")
+    refs = "".join(f"[{x['ref']}]" for x in lines if x["ref"])
+    desc = "، ".join(f"{x['item']} {x['amount']:,.0f}" for x in lines)
+    src = f"مجموع {len(lines)} بنود مصروفات ثابتة ({desc}) {refs}".strip()
+    if missing and config.STRICT_SOURCING:
+        src += " — لا يشمل بنوداً بلا مصدر: " + "، ".join(missing)
+    return {"base": total, "down": total * 1.1, "up": total * 0.95, "source": src, "confidence": conf,
+            "breakdown": lines}, warns
+
+
 def parse_product_mix(raw: Any, findings: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
     """ينقّي مزيج المنتجات: 2 إلى 5 منتجات بسعر موجب وتكلفة أقل منه، وتُعاد الحصص لتجمع 1."""
     if not isinstance(raw, list):
@@ -202,9 +350,18 @@ def parse_product_mix(raw: Any, findings: List[Dict[str, Any]]) -> Tuple[List[Di
         n = int(ref) if isinstance(ref, (int, float)) or (isinstance(ref, str) and ref.isdigit()) else None
         if n is not None and not (1 <= n <= len(findings)):
             n = None
+        if n and not findings[n - 1].get("client") and not sourcing.price_fresh(findings[n - 1]):
+            warns.append(f"مزيج المنتجات: مصدر سعر «{it['product']}» [{n}] قديم، فلم يُعتمد.")
+            n = None
+        rationale = str(it.get("rationale") or "").strip()[:200]
+        missing = n is None and config.STRICT_SOURCING
+        if missing:
+            rationale = f"{sourcing.MISSING}: لا سعر منشور لهذا المنتج؛ القيمة مرجعية للحساب فقط"
+            warns.append(f"مزيج المنتجات: سعر «{str(it['product']).strip()[:60]}» {sourcing.MISSING}؛ "
+                         "استُخدمت قيمة مرجعية للحساب فقط وسيُسأل عنه العميل.")
         items.append({"product": str(it["product"]).strip()[:60], "share": share, "price": price, "var_cost": vc,
                       "ref": n, "official": bool(n and findings[n - 1].get("official")),
-                      "rationale": str(it.get("rationale") or "").strip()[:200]})
+                      "rationale": rationale, **({"missing": True} if missing else {})})
     if len(items) < 2:
         return [], warns
     total = sum(i["share"] for i in items)
@@ -313,7 +470,7 @@ class AssumptionExtractor:
             + f"مقتطفات البحث:\n{snippets}"
         )
         try:
-            data = ask_json(self.gateway, prompt=prompt, system_prompt=SYSTEM_PROMPT, tracker=tracker)
+            data = ask_json(self.gateway, prompt=prompt, system_prompt=system_prompt(), tracker=tracker)
         except Exception as exc:  # noqa: BLE001
             logger.error("فشل استخراج الفرضيات: %s", exc)
             return {}, [f"تعذّر استخراج الفرضيات التشغيلية من البحث ({type(exc).__name__})."], "وحدة"
@@ -321,7 +478,12 @@ class AssumptionExtractor:
 
 
 def _tag(f: Dict[str, Any]) -> str:
-    return "(رسمي) " if f.get("official") else ("(ملف من العميل) " if f.get("client") else "")
+    tag = "(رسمي) " if f.get("official") else ("(ملف من العميل) " if f.get("client") else "")
+    if sourcing.is_social(f):
+        tag += "(تواصل اجتماعي) "
+    if not sourcing.price_fresh(f):
+        tag += "(قديم) "
+    return tag
 
 
 def build_overrides(
@@ -334,18 +496,64 @@ def build_overrides(
     client_figures: str = "",
     industry: Optional[str] = None,
     context: str = "",
+    market=None,
 ) -> Tuple[Dict[str, Dict[str, Any]], List[str]]:
-    """يجمع فرضيات الدولة الرسمية وفرضيات المشروع المستخرجة من البحث في overrides واحد."""
+    """يجمع فرضيات الدولة الرسمية وفرضيات المشروع المستخرجة من البحث في overrides واحد.
+
+    market (اختياري، MarketResearchAgent): يفعّل البحث الإضافي:
+      * سعر الفائدة من موقع البنك المركزي إن لم ينشر البنك الدولي سعر الإقراض للدولة.
+      * جولة سد الفجوات (GAP_SEARCH): لكل فرضية بقيت «غير متوفرة» بحث موجّه حديث وقراءة الصفحات كاملة وسؤال Grok،
+        ثم إعادة الاستخراج. المقتطفات الجديدة تُلحق بقائمة findings نفسها (فتبقى الإحالات [n] صحيحة).
+    """
+    from utils import fx
+    from utils.country_data import central_bank_query, resolve_country
     overrides, notes = macro_overrides(location, project_idea, industry)
+    iso3 = (resolve_country(location) or {}).get("iso3")
+    if market is not None and "interest" not in overrides and iso3:
+        try:
+            q, domains = central_bank_query(iso3)
+            if domains:
+                seen = {f.get("url") for f in findings}
+                got = [r for r in market._execute_search(q, tracker=tracker, include_domains=domains, fresh=True)
+                       ["results"][:4] if r["url"] not in seen]
+                findings.extend({**r, "topic": "central_bank", "official": True} for r in got)
+                if got:
+                    notes.append(f"سعر الفائدة: لا ينشر البنك الدولي سعر الإقراض للدولة، فبُحث في موقع البنك المركزي "
+                                 f"({len(got)} مصدر).")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("تعذر البحث عن سعر الفائدة في موقع البنك المركزي: %s", exc)
+    rates = fx.rates_note([iso3])
+    if rates:
+        context = f"{context}\n\n{rates}" if context else rates
     if findings or client_figures:
         ext = extractor or AssumptionExtractor()
         kw = {"context": context} if context else {}
         project_ov, warns, _unit = ext.extract(project_idea, location, capex_usd, findings, tracker,
                                                client_figures=client_figures, **kw)
+        if "interest" in overrides:
+            project_ov.pop("interest", None)   # سعر البنك الدولي الرسمي أولى
         overrides.update(project_ov)
         notes += warns
+        wanted = [k for k in GAP_KEYS if k not in overrides]
+        if market is not None and config.GAP_SEARCH and wanted:
+            try:
+                new = market.gap_search(wanted, project_idea, location, findings, tracker)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("تعذرت جولة سد الفجوات: %s", exc)
+                new = []
+            if new:
+                findings.extend(new)
+                ov2, warns2, _ = ext.extract(project_idea, location, capex_usd, findings, tracker,
+                                             client_figures=client_figures, **kw)
+                found = [k for k in wanted if k in ov2]
+                for k in found:
+                    overrides[k] = ov2[k]
+                notes.append(f"جولة سد الفجوات: بُحث عن {len(wanted)} أرقام غير متوفرة في {len(new)} مصدراً إضافياً "
+                             f"(قراءة الصفحات كاملة ووسائل التواصل)، فوُجد مصدر لـ {len(found)} منها"
+                             + (f": {'، '.join(SPEC[k]['label'] for k in found)}." if found else "."))
+                notes += [w for w in warns2 if any(SPEC[k]["label"] in w for k in found)]
     else:
-        notes.append("لا توجد نتائج بحث، فبقيت الفرضيات التشغيلية افتراضية بثقة Low.")
+        notes.append("لا توجد نتائج بحث، فبقيت الفرضيات التشغيلية «غير متوفرة».")
     return overrides, notes
 
 

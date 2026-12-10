@@ -172,6 +172,28 @@ GLOBAL_DOMAINS = ["worldbank.org", "imf.org", "comtrade.un.org", "fao.org", "uni
 _AFRICA = {"TCD", "CMR", "NER", "MLI", "BFA", "SEN", "MRT", "NGA", "ETH", "KEN", "TZA", "SOM", "DJI", "SDN"}
 
 
+# البنك المركزي لكل دولة (للفائدة حين لا ينشر البنك الدولي سعر الإقراض). دول CEMAC وUEMOA لها بنك إقليمي.
+CENTRAL_BANKS: Dict[str, str] = {
+    "OMN": "cbo.gov.om", "SAU": "sama.gov.sa", "ARE": "centralbank.ae", "QAT": "qcb.gov.qa", "KWT": "cbk.gov.kw",
+    "BHR": "cbb.gov.bh", "EGY": "cbe.org.eg", "JOR": "cbj.gov.jo", "MAR": "bkam.ma", "TUN": "bct.gov.tn",
+    "DZA": "bank-of-algeria.dz", "IRQ": "cbi.iq", "SDN": "cbos.gov.sd", "LBN": "bdl.gov.lb", "TUR": "tcmb.gov.tr",
+    "PAK": "sbp.org.pk", "IND": "rbi.org.in", "NGA": "cbn.gov.ng", "ETH": "nbe.gov.et", "KEN": "centralbank.go.ke",
+    "TZA": "bot.go.tz", "TCD": "beac.int", "CMR": "beac.int", "NER": "bceao.int", "MLI": "bceao.int",
+    "BFA": "bceao.int", "SEN": "bceao.int", "MRT": "bcm.mr", "LBY": "cbl.gov.ly", "YEM": "centralbank.gov.ye",
+    "DJI": "banque-centrale.dj", "SOM": "centralbank.gov.so", "CHN": "pbc.gov.cn", "USA": "federalreserve.gov",
+    "GBR": "bankofengland.co.uk", "DEU": "bundesbank.de",
+}
+
+
+def central_bank_query(iso3: str) -> Tuple[str, List[str]]:
+    """(استعلام، النطاقات) للبحث عن سعر الإقراض أو السعر الرسمي في موقع البنك المركزي وصندوق النقد."""
+    import datetime as _dt
+    cb = CENTRAL_BANKS.get(iso3)
+    name = COUNTRY_EN.get(iso3, iso3)
+    q = f"{name} commercial bank lending interest rate {_dt.date.today().year} central bank policy rate"
+    return q, ([cb] if cb else []) + ["imf.org"]
+
+
 def official_domains(iso3: Optional[str]) -> List[str]:
     """نطاقات الجهات الرسمية للدولة (الإحصاء الوطني والبنك المركزي) + الإقليمية + المنظمات الدولية."""
     out = list(OFFICIAL_DOMAINS.get(iso3 or "", []))

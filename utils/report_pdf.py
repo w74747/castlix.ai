@@ -894,8 +894,9 @@ def _capex_block(bd: Optional[Dict[str, Any]], W: float) -> List[Flowable]:
     t = bd.get("totals") or {}
     drives = bd.get("drives", True)
     intro = (f"قُدّر رأس المال بتسعير كل بند من بحث مخصص في أسعار السوق، على أساس الحجم: {clean(bd.get('scale')) or '—'}. "
-             f"{float(bd.get('sourced_share') or 0):.0%} من قيمة البنود بأسعار منشورة، والباقي تقدير موسوم بثقة منخفضة. "
-             "المتفائل بأدنى الأسعار المرصودة، والمتشائم بأعلاها.")
+             f"{float(bd.get('sourced_share') or 0):.0%} من قيمة البنود بأسعار منشورة. "
+             + (f"بنود سعرها غير متوفر ولم تُجمع (تحتاج عروض أسعار): {clean('، '.join(bd['missing']))}. " if bd.get("missing") else "")
+             + "المتفائل بأدنى الأسعار المرصودة، والمتشائم بأعلاها.")
     if not drives:
         intro += " رأس المال المعتمد في النموذج هو ما حدده العميل، وهذا الجدول للمقارنة وتوزيع البنود."
     out: List[Flowable] = [RTLText("تفصيل النفقات الرأسمالية", size=12.5, font=FONT_BOLD, color=HEAD, space_after=1),
@@ -903,9 +904,10 @@ def _capex_block(bd: Optional[Dict[str, Any]], W: float) -> List[Flowable]:
     rows = [["البند", "الكمية", "سعر الوحدة", "الإجمالي", "النطاق", "الثقة", "المصدر"]]
     for it in bd["items"]:
         kind = it.get("kind", "item")
-        qty = f"{it['qty']:.0%}" if kind != "item" else f"{_qty(it['qty'])} {clean(it.get('unit', ''))}"
-        price = "—" if kind != "item" else _money(it.get("unit_price"))
-        ref = f"[{it['ref']}]" if it.get("ref") else ("تقدير" if kind == "item" else "معياري")
+        qty = f"{it['qty']:.0%}" if kind in ("landed", "contingency") else f"{_qty(it['qty'])} {clean(it.get('unit', ''))}"
+        price = "غير متوفر" if kind == "missing" else ("—" if kind != "item" else _money(it.get("unit_price")))
+        ref = f"[{it['ref']}]" if it.get("ref") else {"item": "تقدير", "missing": "عرض سعر", "landed": "WITS" if "WITS" in str(
+            it.get("source", "")) else "غير متوفر", "contingency": "هيكلي"}.get(kind, "معياري")
         name = clean(it["name"]) + (f" ({clean(it['spec'])})" if it.get("spec") else "")
         rows.append([name, qty, price, _money(it.get("total")),
                      f"من {_money(it.get('total_low'))} إلى {_money(it.get('total_high'))}",
