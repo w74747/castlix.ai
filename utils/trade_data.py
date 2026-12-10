@@ -36,6 +36,24 @@ M49: Dict[str, int] = {
     "CHN": 156, "USA": 842, "GBR": 826, "DEU": 276,
 }
 
+# رموز Comtrade التي تخالف الرقم الدولي ISO 3166 (بقية الدول رمزها هو الرقم الدولي نفسه)
+_COMTRADE_EXCEPTIONS = {"IND": 699, "USA": 842, "FRA": 251, "CHE": 757, "NOR": 579, "TWN": 490}
+
+
+def comtrade_code(iso3: Optional[str]) -> Optional[int]:
+    """رمز الدولة في Comtrade لأي دولة: الجدول أعلاه، وإلا الرقم الدولي من pycountry."""
+    if not iso3:
+        return None
+    if iso3 in M49 or iso3 in _COMTRADE_EXCEPTIONS:
+        return M49.get(iso3) or _COMTRADE_EXCEPTIONS[iso3]
+    try:
+        import pycountry
+        c = pycountry.countries.get(alpha_3=iso3)
+        return int(c.numeric) if c else None
+    except (ImportError, ValueError):
+        return None
+
+
 _HS = re.compile(r"^(\d{4}|\d{6})$")
 
 

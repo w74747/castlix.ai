@@ -59,6 +59,9 @@ from utils.wb_sector import wb_sector_findings
 from utils.tariff_data import tariff_findings
 from utils.trade_data import M49, normalize_hs, trade_findings
 from agents.verifier import verify_overrides
+from agents.opportunity_scan import OpportunityScanAgent, collect_official as scan_official, research_queries
+from utils.country_data import country_name_en
+from utils.opportunity_pdf import build_scan_pdf
 from agents.questions import apply_answers, build_questions, parse_answers, questions_text
 from agents.assumptions_agent import merge_client_file_overrides
 from utils.project_store import ProjectStore
@@ -88,7 +91,9 @@ PIPELINE_LOCK_SECONDS = 1800
     EXISTING_CONFIRM,
     INVOICE_DETAILS,
     UPDATE_CONFIRM,
-) = range(10)
+    SCAN_COUNTRY,
+    SCAN_CONFIRM,
+) = range(12)
 
 # حماية مشددة: النظام يفشل مغلقاً تلقائياً
 AUTH = filters.User(user_id=list(config.ALLOWED_USER_IDS))
@@ -172,13 +177,17 @@ async def balance_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     last = context.user_data.get("last_project")   # آخر مشروع صدر ملفه: يبقى لاستقبال ملفات إضافية لاحقاً
     active = context.user_data.get("active_project")
+    last_scan = context.user_data.get("last_scan")   # آخر استكشاف فرص: يبقى لأمر /study
     context.user_data.clear()
     if last:
         context.user_data["last_project"] = last
     if active:
         context.user_data["active_project"] = active
+    if last_scan:
+        context.user_data["last_scan"] = last_scan
     keyboard = [
         ["1️⃣ جمع بيانات مشروع جديد", "2️⃣ جمع بيانات شركة قائمة"],
+        ["🌍 استكشاف الفرص في دولة"],
         ["📄 طلب عرض سعر / فاتورة"]
     ]
     await update.message.reply_text(
@@ -219,6 +228,19 @@ async def choose_track(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 
     if "عرض سعر" in choice or "فاتورة" in choice:
         return await start_invoice_flow(update, context)
+
+    if "استكشاف" in choice or "فرص" in choice:
+        context.user_data["service_type"] = "COUNTRY_SCAN"
+        await update.message.reply_text(
+            "🌍 <b>استكشاف الفرص في دولة</b>\n\n"
+            "أحدد لك فرص المشاريع في أي دولة انطلاقاً من ثرواتها ومواردها الطبيعية وموادها الخام المتاحة "
+            "ومؤشراتها الاقتصادية وهيكل تجارتها، من مصادر رسمية ودولية (البنك الدولي، UN Comtrade، FAOSTAT، IMF، USGS...).\n\n"
+            "👈 <i>ما الدولة؟</i> ويمكنك إضافة قطاع تفضّله أو نوع مستثمر في الرسالة نفسها "
+            "(مثل: «تشاد، التركيز على الزراعة والتصنيع الغذائي»).",
+            reply_markup=ReplyKeyboardRemove(),
+            parse_mode="HTML"
+        )
+        return SCAN_COUNTRY
 
     await update.message.reply_text("يرجى اختيار أحد الخيارات من القائمة.")
     return CHOOSE_TRACK
@@ -764,6 +786,144 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
 
 
 # -----------------------------------------------------------------------------
+# استكشاف الفرص في دولة: الثروات والموارد والمؤشرات ← فرص مرتبة بمصفوفة تقييم ثابتة
+# -----------------------------------------------------------------------------
+async def scan_country(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    text = (update.message.text or "").strip()
+    country = resolve_country(text)
+    if not country:
+        await update.message.reply_text("لم أتعرف على الدولة. اكتب اسمها بالعربية أو الإنجليزية (مثل: تشاد، Brazil).")
+        return SCAN_COUNTRY
+    # ما بعد اسم الدولة تركيز اختياري يحدده المستخدم
+    focus = text if len(text) > len(country["name_ar"]) + 3 else ""
+    context.user_data["scan"] = {"country": country, "focus": focus[:300]}
+    await update.message.reply_text(
+        "🌍 <b>نطاق الاستكشاف:</b>\n"
+        f"• <b>الدولة:</b> {esc(country['name_ar'])}\n"
+        + (f"• <b>التركيز:</b> {esc(focus[:300])}\n" if focus else "• <b>التركيز:</b> كل القطاعات\n")
+        + "\nيستغرق الإعداد عدة دقائق ويصلك ملف PDF بالفرص المرتبة. هل نبدأ؟ (نعم / تعديل)",
+        parse_mode="HTML",
+    )
+    return SCAN_CONFIRM
+
+
+async def scan_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    text = (update.message.text or "").strip()
+    if not is_yes(text):
+        if len(text) > 3:   # رسالة فيها دولة أو تركيز جديد
+            return await scan_country(update, context)
+        await update.message.reply_text("حسناً، اكتب الدولة والتركيز المطلوب:")
+        return SCAN_COUNTRY
+    uid = update.effective_user.id
+    if not cache.acquire_lock(uid, timeout_seconds=PIPELINE_LOCK_SECONDS):
+        await update.message.reply_text("⏳ لديك طلب قيد المعالجة بالفعل. يرجى الانتظار حتى اكتماله.")
+        return ConversationHandler.END
+    scan = dict(context.user_data.get("scan") or {})
+    await update.message.reply_text("⏳ بدأ Castlix استكشاف الفرص. ستصلك الملفات فور جاهزيتها.")
+    context.application.create_task(run_country_scan(context.application, update.effective_chat.id, uid, scan))
+    return ConversationHandler.END
+
+
+async def run_country_scan(app: Application, chat_id: int, user_id: int, scan: Dict[str, Any]) -> None:
+    """بيانات الدولة الرسمية + بحث موجّه + وكيل الفرص + ملف PDF."""
+    tracker = CostTracker("COUNTRY_SCAN", user_id)
+    bot = app.bot
+    country, focus = scan["country"], scan.get("focus") or ""
+    name = country["name_ar"]
+    notes: List[str] = []
+    try:
+        await safe_send(bot, chat_id, f"🏛 <b>فرص {esc(name)}</b>\nجاري جمع بيانات الدولة الرسمية "
+                                      "(البنك الدولي، Comtrade، FAOSTAT، IMF)...")
+        findings, profile, signals = await asyncio.to_thread(scan_official, country, tracker)
+        if not signals.get("top_exports"):
+            notes.append(f"لم تتوفر بيانات تجارة مفصلة لـ {name} في UN Comtrade لآخر أربع سنوات؛ "
+                         "فجوات القيمة المضافة لم تُحسب آلياً.")
+
+        if config.TAVILY_API_KEY or config.EXA_API_KEY:
+            await safe_send(bot, chat_id, f"🔎 <b>فرص {esc(name)}</b>\nجاري البحث في مصادر الثروات والاستثمار "
+                                          "(USGS، EITI، IFC، UNCTAD، IRENA، جهة الاستثمار الوطنية)...")
+            try:
+                items = research_queries(name, country_name_en(country["iso3"]), country["iso3"], focus)
+                extra = await asyncio.to_thread(MarketResearchAgent().sector_search, items, findings, tracker)
+                findings += extra
+                tracker.stage("scan_search", f"ok: +{len(extra)} مصدر")
+            except Exception as exc:
+                logger.exception("scan search error")
+                tracker.stage("scan_search", f"failed: {type(exc).__name__}")
+        else:
+            tracker.stage("scan_search", "skipped: TAVILY_API_KEY / EXA_API_KEY")
+            notes.append("البحث الموجّه غير مفعّل؛ اعتمد الملف على البيانات الرسمية المفتوحة فقط.")
+
+        n_old = mark_stale(findings)
+        if n_old:
+            notes.append(stale_note(findings))
+
+        agent = OpportunityScanAgent()
+        if not agent.gateway.available_any():
+            await safe_send(bot, chat_id, "❌ لا يوجد نموذج لغوي متاح لتحليل الفرص. تم إشعار الإدارة الفنية.")
+            tracker.stage("scan_agent", "skipped: لا يوجد مفتاح نموذج لغوي")
+            return
+        await safe_send(bot, chat_id, f"🧭 <b>فرص {esc(name)}</b>\nجاري تحديد الفرص وتقييمها (عدة دقائق)...")
+        draft = await asyncio.to_thread(agent.run, country, focus, findings, signals, tracker)
+        tracker.stage("scan_agent", f"ok: {len(draft.opportunities)} فرصة")
+
+        pdf = await asyncio.to_thread(build_scan_pdf, draft, findings, profile, notes)
+        buf = BytesIO(pdf)
+        buf.name = "Castlix_Opportunity_Scan.pdf"
+        await bot.send_document(chat_id=chat_id, document=buf, caption=f"🌍 استكشاف الفرص: {name}"[:1000])
+        tracker.stage("scan_pdf", "ok")
+
+        ops = draft.opportunities
+        ud = getattr(app, "user_data", None)
+        if ud is not None:
+            ud[user_id]["last_scan"] = {"country": country, "opportunities": [
+                {"rank": o["rank"], "title": o["title"], "thesis": o.get("thesis", "")[:500],
+                 "sector": o.get("sector", "")} for o in ops]}
+        if ops:
+            lines = "\n".join(f"{o['rank']}. {esc(o['title'])} — <b>{o['total']:.0f}</b>/100" for o in ops[:5])
+            await safe_send(bot, chat_id, f"✅ اكتمل استكشاف الفرص في <b>{esc(name)}</b>\n\n<b>أعلى الفرص ترتيباً:</b>\n{lines}\n\n"
+                                          "📎 لجمع بيانات مشروع لأي فرصة أرسل /study ثم رقمها، مثل: /study 1")
+        else:
+            await safe_send(bot, chat_id, f"⚠️ اكتمل ملف بيانات {esc(name)} دون قائمة فرص؛ التفاصيل في الملف.")
+    except Exception as exc:
+        logger.exception("country scan error")
+        tracker.stage("scan", f"failed: {type(exc).__name__}")
+        await safe_send(bot, chat_id, f"❌ تعذّر إكمال استكشاف الفرص في {esc(name)}. تم إشعار الإدارة الفنية.")
+    finally:
+        cache.release_lock(user_id)
+        await finish_tracker(app, tracker)
+
+
+async def study_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """/study N: ينقل فرصة من آخر استكشاف إلى مسار جمع بيانات مشروع جديد."""
+    scan = context.user_data.get("last_scan") or {}
+    ops = scan.get("opportunities") or []
+    arg = (context.args or [""])[0] if getattr(context, "args", None) else ""
+    op = next((o for o in ops if str(o["rank"]) == str(arg).strip()), None)
+    if not op:
+        await update.message.reply_text("أرسل /study ثم رقم الفرصة من آخر استكشاف (مثل: /study 1)."
+                                        if ops else "لا يوجد استكشاف فرص سابق. ابدأ من /start ثم «استكشاف الفرص في دولة».")
+        return ConversationHandler.END
+    context.user_data.update({
+        "service_type": "NEW_PROJECT",
+        "project_idea": f"{op['title']}. {op.get('thesis', '')}"[:600],
+        "location": scan["country"]["name_ar"],
+    })
+    context.user_data.pop("capital", None)
+    context.user_data.pop("known_figures", None)
+    context.user_data.pop("client_docs", None)
+    await update.message.reply_text(
+        "🏛 <b>نطاق جمع البيانات:</b>\n"
+        f"• <b>المشروع:</b> {esc(op['title'])}\n"
+        f"• <b>الموقع الجغرافي:</b> {esc(scan['country']['name_ar'])}\n"
+        "• <b>رأس المال:</b> تقدير آلي حسب معايير السوق\n\n"
+        "يمكنك تحديد المدينة أو رأس المال أو أي أرقام مؤكدة الآن، أو أرسل «نعم» للبدء.",
+        parse_mode="HTML",
+    )
+    return NEW_CONFIRM
+
+
+# -----------------------------------------------------------------------------
 # المشاريع المحفوظة: الرجوع إليها، والإجابة عن الأسئلة الحاسمة، وإصدار نسخة محدّثة
 # -----------------------------------------------------------------------------
 UPDATE_WORDS = ("تحديث", "حدث", "حدّث", "update", "إصدار", "اصدار")
@@ -1053,6 +1213,7 @@ def build_application() -> Application:
         entry_points=[
             CommandHandler("start", start, filters=AUTH),
             CommandHandler("invoice", start_invoice_flow, filters=AUTH),
+            CommandHandler("study", study_cmd, filters=AUTH),
             MessageHandler(UPLOAD, after_upload),
         ],
         states={
@@ -1066,8 +1227,11 @@ def build_application() -> Application:
             EXISTING_CONFIRM: [MessageHandler(TEXT, existing_confirm)],
             INVOICE_DETAILS: [MessageHandler(TEXT, handle_invoice_details)],
             UPDATE_CONFIRM: [MessageHandler(UPLOAD, after_upload), MessageHandler(TEXT, update_confirm)],
+            SCAN_COUNTRY: [MessageHandler(TEXT, scan_country)],
+            SCAN_CONFIRM: [MessageHandler(TEXT, scan_confirm)],
         },
-        fallbacks=[CommandHandler("cancel", cancel, filters=AUTH), CommandHandler("start", start, filters=AUTH)],
+        fallbacks=[CommandHandler("cancel", cancel, filters=AUTH), CommandHandler("start", start, filters=AUTH),
+                   CommandHandler("study", study_cmd, filters=AUTH)],
         conversation_timeout=3600,
         name="castlix_main",
         persistent=True,
