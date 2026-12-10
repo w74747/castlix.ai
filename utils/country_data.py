@@ -197,7 +197,102 @@ def resolve_country(location: str) -> Optional[Dict[str, str]]:
     # «مالي» كلمة مستقلة فقط
     if re.search(r"(?<!\w)(مالي|mali)(?!\w)", low):
         return {"iso3": "MLI", "iso2": "ML", "name_ar": "مالي"}
+    return _resolve_any(low)
+
+
+# بقية دول العالم: معيار ISO 3166 عبر pycountry (الأسماء الإنجليزية والعربية)، بحدود كلمة كاملة.
+# الأسماء العربية في pycountry رسمية مطوّلة أحياناً، فنضيف الأسماء الشائعة وأسماء العرض يدوياً.
+ALIASES: Dict[str, str] = {
+    "روسيا": "RUS", "russia": "RUS", "كوريا الجنوبية": "KOR", "south korea": "KOR", "كوريا الشمالية": "PRK",
+    "إيران": "IRN", "سوريا": "SYR", "syria": "SYR", "فيتنام": "VNM", "vietnam": "VNM", "كوت ديفوار": "CIV",
+    "ساحل العاج": "CIV", "ivory coast": "CIV", "côte d'ivoire": "CIV", "cote d'ivoire": "CIV",
+    "الكونغو الديمقراطية": "COD", "drc": "COD", "congo kinshasa": "COD", "democratic republic of the congo": "COD",
+    "الكونغو برازافيل": "COG", "تنزانيا": "TZA", "بوليفيا": "BOL", "فنزويلا": "VEN", "venezuela": "VEN",
+    "لاوس": "LAO", "laos": "LAO", "مولدوفا": "MDA", "فلسطين": "PSE", "palestine": "PSE", "تايوان": "TWN",
+    "غينيا الاستوائية": "GNQ", "غينيا بيساو": "GNB", "بابوا غينيا الجديدة": "PNG", "جنوب السودان": "SSD",
+    "جنوب أفريقيا": "ZAF", "جنوب افريقيا": "ZAF", "إندونيسيا": "IDN", "اندونيسيا": "IDN", "ماليزيا": "MYS",
+    "البرازيل": "BRA", "الأرجنتين": "ARG", "الارجنتين": "ARG", "المكسيك": "MEX", "كندا": "CAN", "أستراليا": "AUS",
+    "استراليا": "AUS", "اليابان": "JPN", "فرنسا": "FRA", "إيطاليا": "ITA", "ايطاليا": "ITA", "إسبانيا": "ESP",
+    "اسبانيا": "ESP", "هولندا": "NLD", "بلجيكا": "BEL", "سويسرا": "CHE", "السويد": "SWE", "النرويج": "NOR",
+    "بولندا": "POL", "أوكرانيا": "UKR", "اوكرانيا": "UKR", "كازاخستان": "KAZ", "أوزبكستان": "UZB",
+    "اوزبكستان": "UZB", "أذربيجان": "AZE", "اذربيجان": "AZE", "أفغانستان": "AFG", "افغانستان": "AFG",
+    "بنغلاديش": "BGD", "سريلانكا": "LKA", "تايلاند": "THA", "الفلبين": "PHL", "ميانمار": "MMR", "كمبوديا": "KHM",
+    "غانا": "GHA", "أوغندا": "UGA", "اوغندا": "UGA", "رواندا": "RWA", "زامبيا": "ZMB", "زيمبابوي": "ZWE",
+    "موزمبيق": "MOZ", "أنغولا": "AGO", "انغولا": "AGO", "ناميبيا": "NAM", "بوتسوانا": "BWA", "مدغشقر": "MDG",
+    "إريتريا": "ERI", "اريتريا": "ERI", "غينيا": "GIN", "سيراليون": "SLE", "ليبيريا": "LBR", "توغو": "TGO",
+    "بنين": "BEN", "الغابون": "GAB", "جزر القمر": "COM", "تشيلي": "CHL", "بيرو": "PER", "كولومبيا": "COL",
+    "الإكوادور": "ECU", "اليونان": "GRC", "البرتغال": "PRT", "رومانيا": "ROU", "صربيا": "SRB", "ألبانيا": "ALB",
+    "البوسنة": "BIH", "جورجيا": "GEO", "أرمينيا": "ARM", "قيرغيزستان": "KGZ", "طاجيكستان": "TJK",
+    "تركمانستان": "TKM", "منغوليا": "MNG", "نيبال": "NPL", "نيوزيلندا": "NZL", "إيرلندا": "IRL", "ايرلندا": "IRL",
+}
+AR_NAME: Dict[str, str] = {
+    "KOR": "كوريا الجنوبية", "PRK": "كوريا الشمالية", "IRN": "إيران", "SYR": "سوريا", "VNM": "فيتنام",
+    "RUS": "روسيا", "COD": "الكونغو الديمقراطية", "COG": "الكونغو", "TZA": "تنزانيا", "BOL": "بوليفيا",
+    "VEN": "فنزويلا", "LAO": "لاوس", "MDA": "مولدوفا", "PSE": "فلسطين", "TWN": "تايوان", "GNQ": "غينيا الاستوائية",
+    "CIV": "كوت ديفوار", "MKD": "مقدونيا الشمالية", "CZE": "التشيك", "GBR": "المملكة المتحدة", "USA": "الولايات المتحدة",
+}
+_ALL: List[Tuple[str, str, str, str, str]] = []   # (الاسم المطبّع، ISO3، ISO2، العربي، الإنجليزي)
+_TASHKEEL = re.compile("[\u064B-\u0652\u0640]")
+
+
+def _norm_name(s: str) -> str:
+    s = _TASHKEEL.sub("", (s or "").lower()).replace("’", "'")
+    return s.translate(str.maketrans({"أ": "ا", "إ": "ا", "آ": "ا", "ى": "ي", "ة": "ه"}))
+
+
+def _world() -> List[Tuple[str, str, str, str, str]]:
+    if _ALL:
+        return _ALL
+    try:
+        import gettext
+        import pycountry
+        try:
+            ar = gettext.translation("iso3166-1", pycountry.LOCALES_DIR, languages=["ar"]).gettext
+        except OSError:
+            ar = lambda x: x  # noqa: E731
+        rows = []
+        by3 = {}
+        for c in pycountry.countries:
+            en = getattr(c, "common_name", None) or c.name
+            name_ar = AR_NAME.get(c.alpha_3) or _TASHKEEL.sub("", ar(c.name).split("،")[0]).strip()
+            by3[c.alpha_3] = (c.alpha_2, name_ar, en)
+            names = {c.name, en, ar(c.name).split("،")[0], name_ar}
+            if getattr(c, "official_name", None):
+                names.add(c.official_name)
+            for n in names:
+                n = _norm_name(n).strip()
+                if len(n) >= 4:
+                    rows.append((n, c.alpha_3, c.alpha_2, name_ar, en))
+        for alias, iso3 in ALIASES.items():
+            if iso3 in by3:
+                i2, name_ar, en = by3[iso3]
+                rows.append((_norm_name(alias), iso3, i2, name_ar, en))
+        rows.sort(key=lambda x: -len(x[0]))   # الأطول أولاً: «غينيا الاستوائية» قبل «غينيا»
+        _ALL.extend(rows)
+    except ImportError:
+        logger.info("pycountry غير مثبتة: التعرف على الدول يقتصر على القائمة الأساسية")
+    return _ALL
+
+
+def _resolve_any(low: str) -> Optional[Dict[str, str]]:
+    text = _norm_name(low)
+    for n, iso3, iso2, name_ar, en in _world():
+        # العربية تقبل «ال» التعريف أو حرف جر ملتصقاً قبل الاسم (بالبرازيل، والهند)
+        pre = r"(?<!\w)(?:ال|بال|وال|لل|في|ب|و|ل)?" if not n.isascii() else r"(?<!\w)"
+        if re.search(pre + re.escape(n) + r"(?!\w)", text):
+            COUNTRY_EN.setdefault(iso3, en)
+            return {"iso3": iso3, "iso2": iso2, "name_ar": name_ar}
     return None
+
+
+def country_name_en(iso3: str) -> str:
+    """الاسم الإنجليزي لأي دولة (لاستعلامات البحث)."""
+    if iso3 in COUNTRY_EN:
+        return COUNTRY_EN[iso3]
+    for _n, i3, _i2, _ar, en in _world():
+        if i3 == iso3:
+            return en
+    return iso3
 
 
 def _wb_value(iso3: str, indicator: str, years: int = 1) -> Optional[Tuple[float, str]]:

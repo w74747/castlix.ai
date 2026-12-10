@@ -66,9 +66,17 @@ def enabled() -> bool:
 
 
 def _m49(iso3: str) -> Optional[int]:
-    """رمز M49 الرسمي (FAOSTAT يستخدمه)؛ جدول Comtrade مع تصحيح استثناءاته (الهند والولايات المتحدة)."""
+    """رمز M49 الرسمي (FAOSTAT يستخدمه)؛ جدول Comtrade مع تصحيح استثناءاته، وإلا الرقم الدولي لأي دولة."""
     from utils.trade_data import M49
-    return {"IND": 356, "USA": 840}.get(iso3) or M49.get(iso3)
+    got = {"IND": 356, "USA": 840, "FRA": 250, "CHE": 756, "NOR": 578}.get(iso3) or M49.get(iso3)
+    if got:
+        return got
+    try:
+        import pycountry
+        c = pycountry.countries.get(alpha_3=iso3)
+        return int(c.numeric) if c else None
+    except (ImportError, ValueError):
+        return None
 
 
 _bulk_locks: Dict[str, threading.Lock] = {d: threading.Lock() for d in BULK}
@@ -132,6 +140,11 @@ def _scan_bulk(path: str, m49: int, years: List[int]) -> List[Dict[str, Any]]:
 
 
 def _bulk_rows(domain: str, iso3: str, item: int, years: List[int]) -> List[Dict[str, Any]]:
+    return [r for r in _bulk_country(domain, iso3, years) if str(r.get("Item Code")) == str(item)]
+
+
+def _bulk_country(domain: str, iso3: str, years: List[int]) -> List[Dict[str, Any]]:
+    """كل صفوف الدولة في المجال للسنوات المطلوبة (من الملف المجمع)."""
     m49 = _m49(iso3)
     if not m49:
         return []
@@ -147,8 +160,7 @@ def _bulk_rows(domain: str, iso3: str, item: int, years: List[int]) -> List[Dict
             return []
 
     # كل صفوف الدولة في المجال تُخزَّن معاً، فالمحصول الثاني لا يحتاج قراءة الملف مرة أخرى
-    rows = data_cache.cached("faostat_bulk", [domain, iso3, years], 30 * data_cache.DAY, fetch) or []
-    return [r for r in rows if str(r.get("Item Code")) == str(item)]
+    return data_cache.cached("faostat_bulk", [domain, iso3, years], 30 * data_cache.DAY, fetch) or []
 
 
 def _auth_header() -> Optional[Dict[str, str]]:
@@ -260,3 +272,46 @@ def crop_findings(iso3: Optional[str], name_ar: str, items: List[int]) -> List[D
             "content": f"بيانات منظمة الأغذية والزراعة (FAOSTAT) عن {item_name} في {name_ar or iso3}: " + "؛ ".join(parts) + ".",
         })
     return out
+
+
+# بنود FAOSTAT التجميعية (مجموعات مثل «الحبوب الأولية») رموزها 1700 فأكثر: تُستبعد من ترتيب المنتجات
+_AGGREGATE_FROM = 1700
+
+
+def top_products(iso3: Optional[str], n: int = 10) -> List[Dict[str, Any]]:
+    """أكبر المنتجات الزراعية والحيوانية للدولة بالكمية (طن) في أحدث سنة متاحة، من الملف المجمع."""
+    if not iso3 or os.getenv("CASTLIX_OFFLINE") == "1" or os.getenv("FAOSTAT_BULK", "1") == "0":
+        return []
+    this_year = _dt.date.today().year
+    rows = _bulk_country("QCL", iso3, list(range(this_year - 6, this_year)))
+    prod: Dict[str, Dict[str, Any]] = {}
+    for r in rows:
+        if r.get("Element") != "Production" or str(r.get("Unit")) != "t":
+            continue
+        try:
+            code = int(str(r.get("Item Code")).lstrip("'"))
+        except ValueError:
+            continue
+        v = _num(r)
+        if code >= _AGGREGATE_FROM or not v:
+            continue
+        cur = prod.get(str(code))
+        if not cur or str(r.get("Year")) > cur["year"]:
+            prod[str(code)] = {"item": r.get("Item"), "code": code, "year": str(r.get("Year")), "tonnes": v}
+    return sorted(prod.values(), key=lambda x: -x["tonnes"])[:n]
+
+
+def products_finding(iso3: Optional[str], name_ar: str, n: int = 10) -> List[Dict[str, Any]]:
+    """مقتطف رسمي بأكبر المنتجات الزراعية للدولة (لمسح الفرص على مستوى الدولة)."""
+    top = top_products(iso3, n)
+    if not top:
+        return []
+    year = max(int(t["year"]) for t in top)
+    return [{
+        "url": PAGE.format(domain="QCL"), "official": True, "topic": "faostat", "year": year,
+        "title": f"FAOSTAT — أكبر المنتجات الزراعية والحيوانية في {name_ar or iso3}",
+        "content": (f"أكبر المنتجات الزراعية والحيوانية في {name_ar or iso3} بالكمية حسب منظمة الأغذية والزراعة "
+                    "(أحدث سنة متاحة لكل منتج): "
+                    + "؛ ".join(f"{t['item']}: {t['tonnes']:,.0f} طن ({t['year']})" for t in top) + "."),
+        "products": top,
+    }]
