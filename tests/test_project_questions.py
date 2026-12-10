@@ -113,4 +113,4 @@ def test_answer_then_update_reuses_snapshot(env, monkeypatch):
     assert calls["market"] == 1                                  # لا بحث جديد: لقطة البحث نفسها
     p2 = bot.ProjectStore().get(7, pid)
     assert p2["version"] == 2 and not any(x["key"] == "fixed_opex" for x in p2["questions"])
-    assert any(d["document"].name == "Castlix_Project_Data.pdf" for d in sent["docs"])
+    assert any(d["document"].name == "Castlix_Detailed_Report.pdf" for d in sent["docs"])

@@ -144,6 +144,24 @@ MISSING_PROMPT = """أنت محلل يحدد حدود ملف بيانات الم
 "why": "كيف قد تغيّر النتيجة، مع ذكر الافتراض المتأثر ونتيجة الحساسية العكسية إن انطبقت",
 "how": "كيف ومن أين يمكن الحصول عليها"}]}"""
 
+TEASER_PROMPT = """أنت محلل في بيت خبرة يكتب «التقرير المبدئي» للمشروع: ورقتان تعرّفان المستثمر بالمشروع وتلفتان انتباهه
+إلى حجم الفرصة وحجم السوق، بالأرقام لا بالصفات. الأهم أولاً، وجمل قصيرة.
+أجب بـ JSON فقط:
+{
+  "headline": "جملة واحدة لا تتجاوز 22 كلمة تلخص الفرصة، وفيها رقم موثق من المقتطفات مع إحالته [n] إن وجد",
+  "intro": "جملتان إلى ثلاث: ما المشروع، ولمن يبيع، ومن أين يأتي دخله",
+  "market": [{"label": "ما يقيسه الرقم بدقة (مثل: واردات عُمان من زيت السمسم)", "value": "الرقم بوحدته كما ورد في المقتطف (مثل: 12.4 مليون دولار)",
+              "year": "سنة البيان إن وردت، وإلا نص فارغ", "ref": 3}],
+  "opportunity": ["من 3 إلى 4 نقاط: لماذا هذه فرصة الآن (فجوة عرض، واردات يمكن استبدالها، نمو طلب، ميزة تكلفة أو موقع)"],
+  "advantages": ["من 2 إلى 3 مزايا أو عوامل نجاح يملكها المشروع من واقع المقتطفات"]
+}
+قواعد خاصة بهذا التقرير:
+- market: حتى 4 أرقام لحجم السوق والطلب (حجم السوق، الاستهلاك، الواردات، الإنتاج، النمو)، الأقرب لبلد المشروع والأحدث أولاً.
+  كل رقم يجب أن يرد حرفياً في المقتطف المحال إليه بـ ref. إن لم تجد رقماً موثقاً فأعد قائمة فارغة، ولا تقدّر.
+- كل نقطة في opportunity وadvantages تنتهي بإحالة [n]، أو تبدأ بـ«استنتاج:» إن كانت تفسيراً.
+- أرقام المشروع المالية (الاستثمار، الإيراد، العائد) لا تكتبها هنا؛ تُعرض من النموذج المالي مباشرة.
+""" 
+
 
 def _json(raw: str) -> Dict[str, Any]:
     m = re.search(r"\{.*\}", raw or "", re.DOTALL)
@@ -264,6 +282,7 @@ class StudyDraft:
     qa_notes: List[str] = field(default_factory=list)
     missing_info: List[Dict[str, Any]] = field(default_factory=list)   # المعلومات الناقصة التي قد تغيّر النتيجة
     failure: List[Dict[str, Any]] = field(default_factory=list)        # شروط فشل المشروع (finance_core.failure_conditions)
+    teaser: Dict[str, Any] = field(default_factory=dict)                 # محتوى التقرير المبدئي للمستثمر
 
 
 _UNVERIFIED = re.compile(r"تعذ[ّ]?ر التحقق")
@@ -298,6 +317,55 @@ def fallback_missing(assumptions: List[Dict[str, Any]], reverse: List[Dict[str, 
             items.append({"item": f"قيمة موثقة لـ«{a.get('label', '')}»", "impact": "متوسط",
                           "why": "الافتراض الحالي تقدير بلا مصدر.", "how": "مصدر رسمي أو بيانات من العميل."})
     return items[:8]
+
+
+_NUM = re.compile(r"\d+(?:[.,]\d+)*")
+
+
+def _digits(s: str) -> str:
+    return re.sub(r"[^0-9.]", "", str(s).replace(",", ""))
+
+
+def validate_market_figures(items: Any, findings: List[Dict[str, Any]], limit: int = 4) -> List[Dict[str, Any]]:
+    """أرقام حجم السوق في التقرير المبدئي: لا يبقى إلا رقم له إحالة صالحة ويرد رقمه في نص مصدره."""
+    out: List[Dict[str, Any]] = []
+    for it in items if isinstance(items, list) else []:
+        if not isinstance(it, dict):
+            continue
+        try:
+            ref = int(it.get("ref"))
+        except (TypeError, ValueError):
+            continue
+        value, lab = str(it.get("value") or "").strip(), str(it.get("label") or "").strip()
+        nums = [_digits(n) for n in _NUM.findall(value.translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")))]
+        if not (1 <= ref <= len(findings)) or not lab or not nums:
+            continue
+        src = findings[ref - 1]
+        text = _digits_text(f"{src.get('title', '')} {src.get('content', '')}")
+        main = max(nums, key=len).rstrip(".")
+        if main and main in text:
+            out.append({"label": lab[:120], "value": value[:40], "year": str(it.get("year") or "").strip()[:12],
+                        "ref": ref})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _digits_text(s: str) -> str:
+    """نص المصدر بأرقام لاتينية وبلا فواصل الآلاف، للبحث عن رقم بعينه."""
+    return str(s).translate(str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")).replace(",", "").replace("٬", "")
+
+
+def _cited_points(items: Any, n_sources: int, limit: int) -> List[str]:
+    out = []
+    for p in items if isinstance(items, list) else []:
+        if isinstance(p, str) and p.strip():
+            t = check_citations(p.strip(), n_sources)["text"].strip()
+            if t and (_CITE.search(t) or _CONCLUSION.search(t)):
+                out.append(t)
+        if len(out) >= limit:
+            break
+    return out
 
 
 class StudyTeam:
@@ -402,6 +470,30 @@ class StudyTeam:
             logger.warning("تعذر التدقيق: %s", exc)
             return []
 
+    def _teaser(self, ctx: Dict[str, Any], sections: Dict[str, str], findings: List[Dict[str, Any]],
+                tracker) -> Dict[str, Any]:
+        """محتوى التقرير المبدئي: عنوان جاذب، وتعريف، وأرقام حجم السوق الموثقة، ونقاط الفرصة."""
+        body = "\n\n".join(f"=== {SECTIONS[k]['title']} ===\n{v[:2500]}" for k, v in sections.items()
+                           if k in ("market", "technical", "value_chain"))
+        try:
+            data = self._ask_json(f"{TEASER_PROMPT}\n{COMMON_RULES}",
+                                   f"المشروع: {ctx['project']} | {ctx['location']} | القطاع: {ctx['plan'].get('sector', '')}\n"
+                                   f"نموذج العمل: {ctx['plan'].get('business_model', '')}\n\n"
+                                   f"مؤشرات النموذج:\n{ctx['metrics_block']}\n\nالأقسام:\n{body}\n\n"
+                                   f"المقتطفات:\n{ctx['snippets']}", tracker, tier="light")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("تعذر إعداد التقرير المبدئي: %s", exc)
+            return {}
+        n = ctx["n_sources"]
+        headline = check_citations(str(data.get("headline") or "").strip(), n)["text"].strip()
+        return {
+            "headline": headline[:220],
+            "intro": check_citations(str(data.get("intro") or "").strip(), n)["text"].strip()[:600],
+            "market": validate_market_figures(data.get("market"), findings),
+            "opportunity": _cited_points(data.get("opportunity"), n, 4),
+            "advantages": _cited_points(data.get("advantages"), n, 3),
+        }
+
     # ------------------------------------------------------------------
     def run(
         self,
@@ -480,7 +572,10 @@ class StudyTeam:
                         f"وكُتب «تعذّر التحقق» في {n_unv} موضعاً بدل ملء الفراغ برقم تقديري.")
 
         say("🧩 حصر المعلومات الناقصة التي قد تغيّر النتيجة...")
-        missing = self._missing(ctx, sections, tracker)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            teaser_future = pool.submit(self._teaser, ctx, sections, findings, tracker)
+            missing = self._missing(ctx, sections, tracker)
+            teaser = teaser_future.result()
 
         rec = recommend(fin_metrics, wacc, undocumented, total_assumptions)
         say("🧾 كتابة الملخص التنفيذي...")
@@ -500,4 +595,5 @@ class StudyTeam:
             executive = f"قراءة المؤشرات: {rec['verdict']}. {rec['conditions']}"
 
         return StudyDraft(plan=plan, sections=sections, risks=risks, executive=executive,
-                          recommendation=rec, qa_notes=qa_notes, missing_info=missing, failure=failure or [])
+                          recommendation=rec, qa_notes=qa_notes, missing_info=missing, failure=failure or [],
+                          teaser=teaser)

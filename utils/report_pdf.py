@@ -1,5 +1,5 @@
 """
-report_pdf.py — يبني ملف بيانات المشروع المبدئية كملف PDF عربي أنيق بخلفية بيضاء وألوان فاتحة.
+report_pdf.py — يبني التقرير المفصل لبيانات المشروع كملف PDF عربي أنيق بخلفية بيضاء وألوان فاتحة.
 
 الاتجاه من اليمين لليسار يُعالَج يدوياً: نلفّ السطور على النص المنطقي، ثم نرتّب كل سطر بصرياً
 (تشكيل الحروف عبر arabic_reshaper وخوارزمية الاتجاه عبر python-bidi). الخط Tajawal مضمّن في الملف
@@ -601,7 +601,7 @@ class _Doc(BaseDocTemplate):
     def __init__(self, buf, meta: Dict[str, Any]):
         super().__init__(buf, pagesize=A4, leftMargin=MARGIN_X, rightMargin=MARGIN_X, topMargin=MARGIN_TOP,
                          bottomMargin=MARGIN_BOTTOM, title=meta["title"], author="Castlix",
-                         subject="بيانات مشروع مبدئية", creator="Castlix")
+                         subject=meta.get("subtitle", "التقرير المفصل"), creator="Castlix")
         self.meta = meta
         frame = Frame(MARGIN_X, MARGIN_BOTTOM, PAGE_W - 2 * MARGIN_X, PAGE_H - MARGIN_TOP - MARGIN_BOTTOM, id="body",
                       leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0)
@@ -696,7 +696,7 @@ class _Doc(BaseDocTemplate):
         draw_rtl(c, "القلعة الرقمية  ·  جمع معلومات وبيانات السوق", right, PAGE_H - 118, FONT, 9, GOLD)
 
         # وسم الوثيقة
-        tag = "بيانات اقتصادية"
+        tag = m.get("tag", "تقرير مفصل")
         tw = pdfmetrics.stringWidth(_shape(tag), FONT_BOLD, 8.5) + 22
         top = PAGE_H * 0.55
         c.setStrokeColor(GOLD)
@@ -711,7 +711,7 @@ class _Doc(BaseDocTemplate):
             y -= 38
             _draw_line(c, line, right, y)
         y -= 28
-        draw_rtl(c, "بيانات مشروع مبدئية", right, y, FONT_MED, 15, GOLD)
+        draw_rtl(c, m.get("subtitle", "التقرير المفصل"), right, y, FONT_MED, 15, GOLD)
         y -= 26
         desc = clean(m["project"])
         if len(desc) > 420:
@@ -924,6 +924,20 @@ def _capex_block(bd: Optional[Dict[str, Any]], W: float) -> List[Flowable]:
     return out
 
 
+def _market_figures_block(figs: List[Dict[str, Any]], W: float) -> List[Flowable]:
+    """جدول أرقام حجم السوق الموثقة (نفسها في التقرير المبدئي)، كل رقم بسنته ومصدره."""
+    if not figs:
+        return []
+    rows = [["المؤشر", "القيمة", "السنة", "المصدر"]]
+    for f in figs:
+        rows.append([clean(f.get("label", "")), clean(f.get("value", "")), clean(f.get("year") or "—"),
+                     f"[{f['ref']}]" if f.get("ref") else "—"])
+    return [RTLText("أرقام السوق الرئيسية", size=12.5, font=FONT_BOLD, color=HEAD, space_after=1),
+            RTLText("أرقام حجم السوق والطلب كما وردت في مصادرها، وكل رقم طوبق آلياً مع نص المصدر المحال إليه.",
+                    size=9, color=MUTED, space_after=6),
+            rtl_table(rows, [3.2, 1.6, 0.8, 0.8], W, size=9, first_bold=True), Spacer(1, 12)]
+
+
 def build_project_pdf(
     project: str,
     location: str,
@@ -955,6 +969,7 @@ def build_project_pdf(
     _PAGE_REFS.clear()
     plan = (getattr(draft, "plan", None) or {}) if draft else {}
     sections = (getattr(draft, "sections", None) or {}) if draft else {}
+    market_figures = list(((getattr(draft, "teaser", None) or {}) if draft else {}).get("market") or [])
     reco = (draft.recommendation if draft else None) or recommendation or {"verdict": "يتطلب مراجعة", "code": "CONDITIONAL"}
     code = reco.get("code", "CONDITIONAL")
     vcol, vbg = VERDICT_COLORS.get(code, (HEAD, BLUE_PALE))
@@ -963,8 +978,9 @@ def build_project_pdf(
         "project": project, "short": short_title(project, plan), "location": clean(location) or "—",
         "capital": clean(capital) or "تقدير آلي", "date": ar_date(),
         "verdict": reco["verdict"], "code": code, "title": "",
+        "subtitle": "التقرير المفصل · بيانات المشروع وأرقامه", "tag": "تقرير مفصل",
     }
-    meta["title"] = f"بيانات مشروع — {meta['short']}"
+    meta["title"] = f"التقرير المفصل — {meta['short']}"
     W = PAGE_W - 2 * MARGIN_X
 
     # الفصول المتاحة فعلاً (لا نعرض فصلاً فارغاً)
@@ -1000,7 +1016,8 @@ def build_project_pdf(
         story.append(label("المحتويات"))
         story.append(RTLText("ما الذي يحتويه هذا الملف", size=19, font=FONT_BOLD, color=HEAD, leading=28,
                              space_after=2))
-        story.append(RTLText("يجمع هذا الملف بيانات المشروع المبدئية ويرتبها لاستخدامها في إعداد الدراسة. الأرقام المالية بالدولار الأمريكي، وكل فرضية مرتبطة "
+        story.append(RTLText("التقرير المفصل: يجمع بيانات المشروع وأرقامه الدقيقة ويرتبها لاستخدامها في إعداد الدراسة، "
+                             "ويرافقه تقرير مبدئي مختصر للتعريف بالمشروع لدى المستثمرين. الأرقام المالية بالدولار الأمريكي، وكل فرضية مرتبطة "
                              "بمصدرها ودرجة الثقة بها في الملحق.", size=10, color=MUTED))
         story.append(Spacer(1, 8))
         toc_rows = []
@@ -1075,6 +1092,8 @@ def build_project_pdf(
             if k not in num:
                 continue
             chapter(k, SECTIONS[k]["title"])
+            if k == "market":
+                story += _market_figures_block(market_figures, W)
             if sections.get(k):
                 story += render_markdown(sections[k], W, skip_title=SECTIONS[k]["title"])
             else:

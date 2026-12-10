@@ -48,6 +48,7 @@ from utils.doc_parser import DocParseError, parse_financial_document
 from utils.invoice_generator import InvoiceGenerator
 from utils.country_data import resolve_country
 from utils.report_pdf import build_project_pdf, short_title
+from utils.teaser_pdf import build_teaser_pdf
 from utils.fao_data import crop_findings, enabled as fao_enabled, resolve_items as resolve_fao_items
 from utils.imf_data import imf_findings
 from utils.commodity_prices import price_findings, select as select_commodities
@@ -71,6 +72,9 @@ logging.basicConfig(
 # httpx يسجّل رابط كل طلب كاملاً، ورابط تليجرام يحتوي التوكن: نرفع مستواه حتى لا يظهر التوكن في السجلات
 for _noisy in ("httpx", "httpcore", "telegram.request"):
     logging.getLogger(_noisy).setLevel(logging.WARNING)
+
+TEASER_FILE = "Castlix_Teaser.pdf"             # التقرير المبدئي: ورقتان للمستثمر
+DETAILED_FILE = "Castlix_Detailed_Report.pdf"  # التقرير المفصل بأرقامه ومصادره
 
 logger = logging.getLogger("CastlixEngine")
 
@@ -682,9 +686,23 @@ async def run_new_project(app: Application, chat_id: int, user_id: int, data: Di
                     draft, fin.metrics, fin.scenarios, fin.tornado, fin.assumptions, findings, market_html,
                     data_notes, reco, verification, fin.reverse, fin.failure,
                 )
+                # التقرير المبدئي أولاً (ورقتان للمستثمر)، ثم التقرير المفصل
+                try:
+                    teaser_bytes = await asyncio.to_thread(
+                        build_teaser_pdf, data["project_idea"], data["location"], capital, draft, fin.metrics,
+                        fin.scenarios, findings, reco, market_html)
+                    tbuf = BytesIO(teaser_bytes)
+                    tbuf.name = TEASER_FILE
+                    await bot.send_document(chat_id=chat_id, document=tbuf,
+                                            caption=f"📄 التقرير المبدئي للمستثمر: {title}"[:1000])
+                    n_fig = len(((getattr(draft, "teaser", None) or {}) if draft else {}).get("market") or [])
+                    tracker.stage("teaser", f"ok: {n_fig} رقم لحجم السوق")
+                except Exception as exc:
+                    logger.exception("teaser error")
+                    tracker.stage("teaser", f"failed: {type(exc).__name__}")
                 pbuf = BytesIO(pdf_bytes)
-                pbuf.name = "Castlix_Project_Data.pdf"
-                await bot.send_document(chat_id=chat_id, document=pbuf, caption=f"📘 بيانات مشروع: {title}"[:1000])
+                pbuf.name = DETAILED_FILE
+                await bot.send_document(chat_id=chat_id, document=pbuf, caption=f"📘 التقرير المفصل: {title}"[:1000])
                 tracker.stage("pdf", "ok")
             except Exception as exc:
                 logger.exception("pdf error")

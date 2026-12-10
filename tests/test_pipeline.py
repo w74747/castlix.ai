@@ -58,7 +58,8 @@ def test_full_pipeline_with_fake_market(env, monkeypatch):
     )
 
     names = [d["document"].name for d in sent["docs"]]
-    assert names == ["Castlix_Financial_Data.xlsx", "Castlix_Project_Data.pdf",   # الإكسيل ثم الملف PDF
+    assert names == ["Castlix_Financial_Data.xlsx", "Castlix_Teaser.pdf",   # الإكسيل ثم التقرير المبدئي
+                     "Castlix_Detailed_Report.pdf",                          # ثم التقرير المفصل
                      "Castlix_Presentation.pptx", "Castlix_Presentation.pdf"]   # ثم العرض بصيغتيه
     assert all(len(d["caption"]) < 200 for d in sent["docs"])    # التسمية اسم المشروع فقط، لا تفاصيل
     assert cache.acquire_lock(7)                                 # القفل حُرر للمستخدم
@@ -92,7 +93,7 @@ def test_pipeline_survives_market_failure(env, monkeypatch):
             }
         )
     )
-    assert len(sent["docs"]) == 4                                # النموذج المالي والملف والعرض يُسلَّمان رغم فشل السوق
+    assert len(sent["docs"]) == 5                                # النموذج المالي والملف والعرض يُسلَّمان رغم فشل السوق
     assert cache.acquire_lock(7)                                 # تحرير القفل
     cache.release_lock(7)
     assert any("failed" in m for m in sent["msgs"])              # الفشل يظهر في السجلات وتقرير الإدارة بشفافية
@@ -122,7 +123,7 @@ def test_pipeline_uses_client_files(env, monkeypatch):
         "client_docs": [{"name": "عرض.docx", "text": "عرض سعر خط العصر 480,000 دولار"}],
     }))
     names = [d["document"].name for d in sent["docs"]]
-    assert "Castlix_Project_Data.pdf" in names
+    assert "Castlix_Detailed_Report.pdf" in names
     assert any(f.get("client") and "480,000" in f["content"] for f in seen["findings"])
     assert any("عرض.docx" in n for n in seen["notes"])
     all_text = "\n".join(sent["msgs"])
