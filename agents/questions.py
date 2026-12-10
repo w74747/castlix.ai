@@ -63,8 +63,11 @@ def build_questions(assumptions: List[Dict[str, Any]], overrides: Dict[str, Any]
     def add(key: str, kind: str, text: str, current: Optional[float], conf: str, source: str = "") -> None:
         if key in answers:
             return
+        src = str(source or "")
+        m = re.search(r"حد الجدوى:[^|]+", src)
         out.append({"key": key, "kind": kind, "text": text, "current": current, "confidence": conf,
-                    "source": str(source or "")[:160]})
+                    "source": src[:160], "missing": src.startswith("غير متوفر"),
+                    "threshold": m.group(0).strip() if m else ""})
 
     for key, kind, tmpl in SPEC:
         a = by_key.get(key)
@@ -102,8 +105,12 @@ def questions_text(pid: int, title: str, questions: List[Dict[str, Any]], answer
     lines = [f"📋 <b>مشروع #{pid} — {esc(title)}</b>",
              "هذه الأرقام تحسم النتيجة ولم أجد لها مصدراً موثوقاً بما يكفي. إجابتك تُعتمد كما هي في الإصدار التالي:", ""]
     for q in questions:
-        lines.append(f"<b>{q['n']})</b> {esc(q['text'])}\n    تقديري الحالي: {_fmt(q.get('current'), q['kind'])}"
-                     f" ({conf.get(q.get('confidence'), '')})")
+        if q.get("missing"):
+            cur = f"غير متوفر (لا مصدر منشور؛ القيمة المرجعية في الحساب {_fmt(q.get('current'), q['kind'])})"
+        else:
+            cur = f"{_fmt(q.get('current'), q['kind'])} ({conf.get(q.get('confidence'), '')})"
+        lines.append(f"<b>{q['n']})</b> {esc(q['text'])}\n    الرقم الحالي: {cur}"
+                     + (f"\n    {esc(q['threshold'])}" if q.get("threshold") else ""))
     lines += ["", "✍️ أجب برسالة واحدة أو أكثر بهذا الشكل:", "<code>1: 1200</code>", "<code>3: 850000</code>",
               "📎 أو أرسل ملفاً (عرض سعر، فاتورة، عقد). تجاوز ما لا تعرفه.",
               "عندما تنتهي اكتب <b>تحديث</b> لإصدار نسخة جديدة من الملفات.",

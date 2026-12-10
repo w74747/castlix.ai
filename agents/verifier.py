@@ -30,6 +30,7 @@ STATUS_AR = {
     "official": "من مصدر رسمي مباشر", "client": "مقدّم من العميل", "estimate": "تقدير بلا مصدر",
     "unchecked": "لم يُتحقق منه", "breakdown": "مجموع بنود مسعّرة (كل بند مدقق)",
     "mix": "مرجح من مزيج منتجات", "raw": "مبني من ثمن المادة الخام",
+    "missing": "غير متوفر (لا مصدر منشور)",
 }
 _OFFICIAL_HINTS = ("البنك الدولي", "worldbank", "صندوق النقد", "imf.org", "Damodaran", "pwc.com")
 _REF = re.compile(r"^\s*\[(\d{1,3})\]")
@@ -59,7 +60,8 @@ class VerificationReport:
         return (f"دُقق {self.checked} رقماً منسوباً لمقتطفات: {self.count('matched')} مطابق، "
                 f"{self.count('derived')} مشتق، {self.count('unsupported')} غير مدعوم. "
                 f"{self.count('official')} من مصادر رسمية مباشرة، {self.count('client')} من العميل، "
-                f"{self.count('estimate')} تقدير بلا مصدر.")
+                f"{self.count('estimate')} تقدير بلا مصدر، {self.count('missing')} غير متوفر. "
+                f"{sum(1 for r in self.rows if (r.get('cross') or {}).get('status') == 'agree')} رقماً أكده مصدر ثانٍ مستقل.")
 
     def to_dict(self) -> Dict[str, Any]:
         return {"rows": self.rows, "summary": self.summary()}
@@ -105,8 +107,10 @@ def _classify(key: str, ov: Dict[str, Any], findings: List[Dict[str, Any]]) -> T
             return ("matched" if literal_match(float(ov["base"]), f.get("content") or "") else "pending"), n
     if src.startswith("مدخل العميل"):
         return "client", None
-    if src.startswith("مجموع") and "بنداً مسعّراً" in src:
+    if src.startswith("مجموع") and ("بنداً مسعّراً" in src or "مصروفات ثابتة" in src):
         return "breakdown", None
+    if src.startswith("غير متوفر"):
+        return "missing", None
     if src.startswith("مزيج منتجات"):
         return "mix", None
     if src.startswith("تكلفة مبنية من ثمن المادة الخام"):
@@ -132,7 +136,22 @@ def verify_overrides(
             continue
         status, n = _classify(key, ov, findings)
         row = {"id": key, "label": LABELS.get(key, key), "value": ov["base"], "ref": n,
-               "status": status, "note": ""}
+               "status": status, "note": "", "evidence": ov.get("evidence"), "cross": ov.get("cross_check")}
+        report.rows.append(row)
+        if status == "pending":
+            pending.append(row)
+
+    # بنود المصروفات الثابتة الموثقة: كل مبلغ منسوب لمقتطف يُطابق بمصدره
+    overrides = dict(overrides)
+    for i, line in enumerate((overrides.get("fixed_opex") or {}).get("breakdown") or []):
+        if not line.get("ref"):
+            continue
+        key = f"fix:{i}"
+        overrides[key] = {"base": line["amount"], "source": f"[{line['ref']}] {line.get('rationale', '')}",
+                          "unit": "USD/سنة", "_mix": True}
+        status, n = _classify(key, overrides[key], findings)
+        row = {"id": key, "label": f"المصروفات الثابتة: {line['item']}", "value": line["amount"], "ref": n,
+               "status": status, "note": "", "evidence": line.get("evidence")}
         report.rows.append(row)
         if status == "pending":
             pending.append(row)
@@ -178,6 +197,11 @@ def verify_overrides(
     out = {k: dict(v) if isinstance(v, dict) else v for k, v in overrides.items()
            if not (isinstance(v, dict) and v.get("_mix"))}
     for row in report.rows:
+        if row["status"] == "unsupported" and row["id"].startswith("fix:"):
+            notes.append(f"التدقيق: {row['label']} لا يدعمه المقتطف [{row['ref']}]؛ خُفضت ثقة المصروفات الثابتة.")
+            if "fixed_opex" in out:
+                out["fixed_opex"]["confidence"] = "Low"
+            continue
         if row["status"] == "unsupported" and row["id"].startswith(("mix:", "raw:")):
             notes.append(f"التدقيق: {row['label']} لا يدعمه المقتطف [{row['ref']}]؛ راجعه قبل الاعتماد.")
             # سعر منتج رئيسي في المزيج (20% أو أكثر من الكمية) بلا دعم من مصدره: ثقة السعر المرجح منخفضة

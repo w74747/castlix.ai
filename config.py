@@ -54,6 +54,11 @@ EXA_API_KEY = os.getenv("EXA_API_KEY")
 SERPAPI_API_KEY = os.getenv("SERPAPI_API_KEY")
 LLAMA_CLOUD_API_KEY = os.getenv("LLAMA_CLOUD_API_KEY")
 PERPLEXITY_API_KEY = os.getenv("PERPLEXITY_API_KEY")
+# بحث وسائل التواصل: Grok (xAI) يبحث في منشورات X والويب بمصادر مرقمة؛ SerpApi يبحث في المنصات الأخرى عبر Google
+XAI_SEARCH_MODEL = os.getenv("XAI_SEARCH_MODEL", "grok-4.7")
+SOCIAL_SEARCH = os.getenv("SOCIAL_SEARCH", "1") == "1"
+SOCIAL_SITES = [d.strip() for d in os.getenv(
+    "SOCIAL_SITES", "instagram.com,tiktok.com,facebook.com,linkedin.com,youtube.com,reddit.com").split(",") if d.strip()]
 
 # ==========================================
 # 3. إعدادات البحث وسلوك الوكلاء
@@ -63,6 +68,20 @@ MARKET_BILINGUAL = os.getenv("MARKET_BILINGUAL", "1") == "1"
 MARKET_INCLUDE_DOMAINS = [
     d.strip() for d in os.getenv("MARKET_INCLUDE_DOMAINS", "").split(",") if d.strip()
 ]
+
+# ==========================================
+# 3-ب. صرامة التوثيق: لا رقم بلا مصدر
+# ==========================================
+# STRICT_SOURCING=1 (الافتراضي): الرقم الذي لا مصدر له يُكتب «غير متوفر» ولا يُقدَّر، ويُحسب بدلاً منه حد الجدوى
+STRICT_SOURCING = os.getenv("STRICT_SOURCING", "1") == "1"
+# فرق مقبول بين مصدرين مستقلين للرقم نفسه حتى يُعدّ متحققاً منه
+CROSS_CHECK_TOLERANCE = _float("CROSS_CHECK_TOLERANCE", 0.15)
+# أقصى عمر (بالسنوات) لمصدر سعر أو تكلفة؛ الأقدم منه يُرفض لأرقام الأسعار
+PRICE_MAX_AGE_YEARS = int(_float("PRICE_MAX_AGE_YEARS", 2))
+# جولة بحث إضافية للأرقام الناقصة بعد الاستخراج الأول (قراءة الصفحات كاملة وبحث وسائل التواصل)
+GAP_SEARCH = os.getenv("GAP_SEARCH", "1") == "1"
+# أسعار معدات من Google Shopping عبر SerpApi: أقصى عدد بنود يُبحث لها في كل مشروع
+SERPAPI_SHOPPING_MAX = int(_float("SERPAPI_SHOPPING_MAX", 4))
 
 # ==========================================
 # 4. التخزين المؤقت وحجم الملفات
@@ -79,6 +98,7 @@ PRICES = {
     "perplexity_usd_per_call": _float("PERPLEXITY_USD_PER_CALL", 0.005),
     "exa_usd_per_call": _float("EXA_USD_PER_CALL", 0.007),
     "serpapi_usd_per_call": _float("SERPAPI_USD_PER_CALL", 0.0),
+    "xai_usd_per_post": _float("XAI_USD_PER_POST", 0.005),
     "llama_usd_per_page": _float("LLAMA_USD_PER_PAGE", 0.003),
     "llm_usd_per_mtok_in": _float("LLM_USD_PER_MTOK_IN", 4.0),
     "llm_usd_per_mtok_out": _float("LLM_USD_PER_MTOK_OUT", 20.0),
@@ -107,6 +127,8 @@ def missing_features() -> List[str]:
         out.append("بحث Exa الإضافي (EXA_API_KEY)")
     if not SERPAPI_API_KEY:
         out.append("المنافسون المحليون من خرائط Google (SERPAPI_API_KEY)")
+    if not XAI_API_KEY:
+        out.append("بحث منشورات X عبر Grok (XAI_API_KEY)")
     if os.getenv("FAOSTAT_BULK", "1") == "0" and not (os.getenv("FAOSTAT_TOKEN") or os.getenv("FAOSTAT_USERNAME")):
         out.append("بيانات المحاصيل FAOSTAT (معطلة بـ FAOSTAT_BULK=0)")
     return out

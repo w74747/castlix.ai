@@ -24,6 +24,8 @@ ITEMS = {
          "query_en": "factory fit-out cost per m2 Chad", "query_local": "تكلفة تجهيز مصنع للمتر انجامينا"},
         {"id": "r1", "category": "rent", "name": "إيجار المقر", "qty": 3, "unit": "شهر",
          "query_en": "warehouse rent N'Djamena", "query_local": "إيجار مستودع انجامينا"},
+        {"id": "p1", "category": "preop", "name": "رسوم التسجيل", "qty": 1, "unit": "وحدة",
+         "query_en": "company registration fees Chad", "query_local": ""},
         {"id": "x", "category": "weird", "name": "", "qty": 1},             # بلا اسم ← يُرفض
         {"id": "z", "category": "preop", "name": "رسوم", "qty": 0},          # كمية صفر ← يُرفض
     ],
@@ -36,7 +38,8 @@ FINDINGS = [
 PRICED = {"items": [
     {"id": "e1", "unit_price": 18000, "low": 15000, "high": 22000, "source_ref": 1, "rationale": ""},
     {"id": "c1", "unit_price": 120, "low": 100, "high": 150, "source_ref": 2},
-    {"id": "r1", "unit_price": 1500, "low": 1200, "high": 1800, "source_ref": 99},   # إحالة غير موجودة
+    {"id": "r1", "unit_price": 1500, "low": 1200, "high": 1800, "source_ref": 3},
+    {"id": "p1", "unit_price": 900, "source_ref": 99},                                # إحالة غير موجودة
 ]}
 
 
@@ -48,7 +51,7 @@ def _bd():
 def test_parse_items_filters_and_normalises():
     scale, items = parse_items(ITEMS)
     assert scale.startswith("طاقة")
-    assert [i["id"] for i in items] == ["e1", "c1", "r1"]
+    assert [i["id"] for i in items] == ["e1", "c1", "r1", "p1"]
     assert items[0]["imported"] and not items[1]["imported"]
 
 
@@ -57,26 +60,52 @@ def test_price_items_sources_and_confidence():
     by = {i.id: i for i in bd.items}
     assert by["e1"].confidence == "Medium" and by["e1"].ref == 1
     assert by["c1"].confidence == "High"                    # مصدر رسمي
-    assert by["r1"].confidence == "Low" and by["r1"].ref is None
-    assert any("غير موجود" in n for n in bd.notes)
+    # وضع الصرامة: سعر بلا مصدر صالح «غير متوفر»، لا يُجمع ويدخل قائمة طلب عروض الأسعار
+    assert by["p1"].kind == "missing" and by["p1"].unit_price == 0 and "غير متوفر" in by["p1"].source
+    assert any("غير متوفر" in n for n in bd.notes)
+    assert {r["id"] for r in bd.rfq()} == {"e1", "p1"}
     assert bd.rent_monthly == 1500
+    # بطاقة المصدر: الجملة الأصلية التي ورد فيها السعر
+    assert by["e1"].evidence["quote"] == "Price: US$ 18,000 per set" and "a.com" in by["e1"].source
+
+
+def test_price_items_legacy_estimates(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "STRICT_SOURCING", False)
+    by = {i.id: i for i in _bd().items}
+    assert by["p1"].kind == "item" and by["p1"].confidence == "Low" and "تقدير" in by["p1"].source
+
+
+def test_cross_check_and_stale_price():
+    findings = FINDINGS + [{"url": "https://d.com/x", "title": "Press", "content": "screw press at 19,000 USD"},
+                           {"url": "https://e.com/old", "title": "old", "content": "120 USD", "year": 2015}]
+    priced = {"items": [{"id": "e1", "unit_price": 18000, "source_ref": 1, "alt_ref": 4, "alt_value": 19000},
+                        {"id": "c1", "unit_price": 120, "source_ref": 5}]}
+    _, items = parse_items(ITEMS)
+    by = {i.id: i for i in price_items(items, priced, findings).items}
+    assert by["e1"].confidence == "High" and by["e1"].cross["status"] == "agree"
+    assert by["c1"].kind == "missing"          # المصدر الوحيد قديم
 
 
 def test_totals_landed_and_contingency():
     bd = _bd()
     t = bd.totals()
     sub = 2 * 18000 + 400 * 120 + 3 * 1500
-    landed = 0.15 * 36000
-    assert t["subtotal"] == sub and t["landed"] == pytest.approx(landed)
+    assert t["subtotal"] == sub and t["landed"] == 0          # لا رمز HS: الرسوم غير متوفرة ولا تُخمَّن
+    bd.items[0].duty, bd.items[0].hs = 0.05, "847920"         # رسوم WITS الفعلية على المعصرة
+    t = bd.totals()
+    landed = 0.05 * 36000
+    assert t["landed"] == pytest.approx(landed)
     assert t["base"] == pytest.approx((sub + landed) * 1.10)
     assert t["low"] < t["base"] < t["high"]
     assert t["rent_annual"] == 18000
     rows = bd.rows()
-    assert [r.kind for r in rows][-2:] == ["landed", "contingency"]
+    assert [r.kind for r in rows][-3:] == ["landed", "contingency", "missing"]
+    assert "WITS" in rows[-3].source and rows[-2].confidence == "Policy"
     assert sum(r.total for r in rows) == pytest.approx(t["base"])
     ov = bd.override()
     assert ov["down"] >= ov["base"] >= ov["up"]
-    assert ov["confidence"] == "Medium"                      # أغلب القيمة بأسعار منشورة
+    assert ov["confidence"] == "Low" and "لا يشمل 1 بنود" in ov["source"]   # بند سعره غير متوفر
     assert _classify("capex", ov, FINDINGS)[0] == "breakdown"
 
 
@@ -126,7 +155,7 @@ class FakeMarket:
     def __init__(self):
         self.queries = []
 
-    def _execute_search(self, q, tracker=None):
+    def _execute_search(self, q, tracker=None, include_domains=None, fresh=False):
         self.queries.append(q)
         f = {"press": FINDINGS[0], "fit-out": FINDINGS[1], "rent": FINDINGS[2]}
         return {"results": [dict(v) for k, v in f.items() if k in q]}

@@ -26,7 +26,9 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
-from agents.finance_core import (HORIZON, Params, failure_conditions, grid_price_volume, reverse_sensitivity, run_model,
+import config
+from utils.sourcing import MISSING, MISSING_SOURCE
+from agents.finance_core import (BREAKEVEN_KEYS, HORIZON, Params, breakeven, failure_conditions, grid_price_volume, reverse_sensitivity, run_model,
                                  tornado)
 
 logger = logging.getLogger("CastlixFinanceAgent")
@@ -34,7 +36,6 @@ logger = logging.getLogger("CastlixFinanceAgent")
 # ---------------------------------------------------------------------------
 # تحويل العملات إلى دولار (ربط رسمي تقريبي)
 # ---------------------------------------------------------------------------
-FX_TO_USD = {"USD": 1.0, "OMR": 2.6008, "SAR": 1 / 3.75, "AED": 1 / 3.6725}
 
 PLACEHOLDER_SOURCE = "افتراض افتراضي للنموذج الأولي — لم يُوثَّق بعد"
 POLICY_SOURCE = "افتراض هيكلي: قرار تمويلي أو محاسبي يحدده المستثمر، وليس رقماً سوقياً — عدّله في ورقة INPUTS"
@@ -123,16 +124,17 @@ def parse_capital(text: Optional[str]) -> Tuple[Optional[float], str]:
         num *= 1e6
     elif re.search(r"ألف|الف|\bk\b|\dk\b|thousand", low):
         num *= 1e3
-    ccy, note = "USD", "دولار"
-    if re.search(r"عماني|omr|ر\.?\s?ع|rial", low):
-        ccy, note = "OMR", "ريال عماني"
-    elif re.search(r"سعودي|sar", low):
-        ccy, note = "SAR", "ريال سعودي"
-    elif re.search(r"درهم|aed", low):
-        ccy, note = "AED", "درهم إماراتي"
-    elif "ريال" in low:
-        ccy, note = "OMR", "ريال (افتُرض عمانياً — تأكد)"
-    usd = num * FX_TO_USD[ccy]
+    from utils import fx
+    ccy, ambiguous = fx.detect(low)
+    note = ccy + (" (افتُرض من اسم عملة ملتبس — تأكد)" if ambiguous else "")
+    if ccy == "USD":
+        usd, note = num, "دولار"
+    else:
+        got = fx.to_usd(num, ccy)
+        if not got:
+            return None, f"لا يتوفر سعر صرف موثق لعملة {ccy}؛ أدخل رأس المال بالدولار"
+        usd, src = got
+        note = f"{note}، سعر الصرف: {src}"
     return usd, f"مدخل المستخدم: «{text.strip()}» ({note}) ← {usd:,.0f} دولار"
 
 
@@ -193,7 +195,37 @@ def default_assumptions(
                 setattr(a, fld, ov[fld])
         if "base" in ov and "down" not in ov:
             a.down = a.up = ov["base"]
+    # وضع الصرامة: ما بقي بلا مصدر يوسم «غير متوفر» صراحة (القيمة مرجعية للحساب فقط، لا تقدير)
+    if config.STRICT_SOURCING:
+        for a in lib:
+            if a.source.startswith(PLACEHOLDER_SOURCE):
+                a.source = MISSING_SOURCE
     return lib
+
+
+def missing_thresholds(items: List[Assumption]) -> List[Dict[str, Any]]:
+    """حد الجدوى لكل رقم «غير متوفر» يحرّك النتيجة: القيمة التي يجب أن يبلغها ليكون صافي القيمة الحالية موجباً.
+    يُلحق نصه بمصدر الفرضية فيظهر في الإكسيل وملف PDF والأسئلة."""
+    p = params_for(items, "base")
+    out: List[Dict[str, Any]] = []
+    for a in items:
+        if a.key not in BREAKEVEN_KEYS or not a.source.startswith(MISSING):
+            continue
+        r = breakeven(p, a.key)
+        unit = a.unit.replace("USD", "دولار")
+        if r["status"] == "threshold":
+            v = r["value"]
+            val = f"{v:.1%}" if a.fmt == "pct" else (f"{v:,.0f}" if abs(v) >= 100 else f"{v:,.2f}")
+            sign = "لا يقل عن" if r["better"] == "higher" else "لا يزيد على"
+            r["text"] = f"حد الجدوى: يكون صافي القيمة الحالية موجباً إذا كان {a.label} {sign} {val} {'' if a.fmt == 'pct' else unit}".strip()
+        elif r["status"] == "always":
+            r["text"] = f"حد الجدوى: صافي القيمة الحالية موجب مهما كانت قيمة {a.label} في النطاق المعقول"
+        else:
+            r["text"] = f"حد الجدوى: لا يصبح صافي القيمة الحالية موجباً بتغيير {a.label} وحده"
+        r["label"] = a.label
+        a.source = f"{a.source} | {r['text']}"
+        out.append(r)
+    return out
 
 
 def params_for(assumptions: List[Assumption], scenario: str = "base") -> Params:
@@ -724,6 +756,21 @@ def _sheet_capex(wb: Workbook, bd: Dict[str, Any], drives: bool, client_capex: O
     if not drives and client_capex:
         _put(ws, f"C{tot + 1}", "رأس المال المدخل من العميل", F_TXT)
         _put(ws, f"I{tot + 1}", client_capex, F_IN, NF_USD)
+    rfq = bd.get("rfq") or []
+    if rfq:
+        q0 = tot + 4
+        ws[f"A{q0}"].value = ("قائمة طلب عروض الأسعار (RFQ): أرسلها لثلاثة موردين على الأقل، "
+                              "وارفع العروض للبوت لتحل محل الأسعار المنشورة في الإصدار التالي")
+        ws[f"A{q0}"].font = F_BOLD
+        _hdr(ws, q0 + 1, ["#", "رمز HS", "البند والمواصفة", "الكمية", "الوحدة", "سبب الطلب"])
+        for n, it in enumerate(rfq, 1):
+            rr = q0 + 1 + n
+            _put(ws, f"A{rr}", n, F_TXT, NF_INT, align="center")
+            _put(ws, f"B{rr}", it.get("hs") or "", F_TXT, align="center")
+            _put(ws, f"C{rr}", it["name"] + (f" — {it['spec']}" if it.get("spec") else ""), F_TXT)
+            _put(ws, f"D{rr}", it["qty"], F_TXT, "#,##0.##", align="center")
+            _put(ws, f"E{rr}", it.get("unit", ""), F_NOTE, align="center")
+            _put(ws, f"F{rr}", it.get("reason", ""), F_NOTE)
     for col, w in zip("ABCDEFGHIJKLM", (5, 18, 46, 10, 14, 15, 14, 14, 16, 16, 16, 60, 9)):
         ws.column_dimensions[col].width = w
     ws.freeze_panes = "D6"
@@ -782,6 +829,7 @@ class FinanceResult:
     assumptions: List[Dict[str, Any]] = field(default_factory=list)  # سجل الفرضيات للتقرير
     capex_breakdown: Optional[Dict[str, Any]] = None                  # تفصيل رأس المال بنداً بنداً (agents/capex_agent)
     failure: List[Dict[str, Any]] = field(default_factory=list)       # شروط فشل المشروع (finance_core.failure_conditions)
+    thresholds: List[Dict[str, Any]] = field(default_factory=list)    # حد الجدوى لكل رقم «غير متوفر»
 
 
 class FinancialModelingAgent:
@@ -805,9 +853,10 @@ class FinancialModelingAgent:
             overrides = dict(overrides or {})
             overrides["capex"] = {
                 "base": t["base"], "down": max(t["high"], t["base"]), "up": min(t["low"], t["base"]),
-                "confidence": "Medium" if share >= 0.6 else "Low",
+                "confidence": "Medium" if share >= 0.6 and not bd.get("missing") else "Low",
                 "source": (f"مجموع {sum(1 for i in bd['items'] if i.get('kind') == 'item')} بنداً مسعّراً من أسعار السوق "
-                           f"({share:.0%} من القيمة بأسعار منشورة)، شاملاً الشحن والتركيب والطوارئ — التفصيل في ورقة CapEx"),
+                           f"({share:.0%} من القيمة بأسعار منشورة)، شاملاً الشحن والرسوم الجمركية والطوارئ — التفصيل في ورقة CapEx"
+                           + (f". لا يشمل بنوداً سعرها {MISSING}: " + "، ".join(bd["missing"]) if bd.get("missing") else "")),
             }
         if capex_usd is None:
             est = (overrides or {}).get("capex")
@@ -819,7 +868,11 @@ class FinancialModelingAgent:
             else:
                 warnings.append(f"رأس المال غير محدد ({capex_note}) — استُخدم افتراض 500,000 دولار بثقة Low.")
         items = default_assumptions(capex_usd, capex_note, overrides)
+        thresholds = missing_thresholds(items)
+        for t in thresholds:
+            warnings.append(f"{t['label']}: {MISSING} — {t['text']}.")
         wb = Workbook()
+        wb._castlix_thresholds = thresholds  # type: ignore[attr-defined]
         _sheet_assumptions(wb, items, project_idea)
         _sheet_model(wb)
         _sheet_checks(wb)
@@ -891,9 +944,12 @@ class FinancialModelingAgent:
             bd["drives"] = parse_capital(capital_text)[0] is None
             base["capex_breakdown"] = bd
         undocumented = sum(1 for a in items if a.confidence == "Low")
+        n_missing = sum(1 for a in items if a.source.startswith(MISSING))
         market_items = sum(1 for a in items if a.confidence != "Policy")
         if undocumented:
-            warnings.append(f"{undocumented} من {market_items} فرضية سوقية غير موثقة (Low) — النتائج أولية فقط.")
+            warnings.append(f"{undocumented} من {market_items} فرضية سوقية غير موثقة (Low)"
+                            + (f"، منها {n_missing} غير متوفر بلا أي مصدر (قيمها مرجعية للحساب فقط، ولكل منها حد جدوى)"
+                               if n_missing else "") + " — النتائج أولية فقط.")
         sens = wb._castlix_sens  # type: ignore[attr-defined]
         return FinanceResult(
             file_bytes=buf.getvalue(), 
@@ -907,6 +963,7 @@ class FinancialModelingAgent:
             tornado=sens.get("tornado", []),
             reverse=sens.get("reverse", []),
             failure=sens.get("failure", []),
+            thresholds=getattr(wb, "_castlix_thresholds", []),
             assumptions=[
                 {"id": a.id, "key": a.key, "label": a.label, "unit": a.unit, "base": a.base, "down": a.down,
                  "up": a.up, "fmt": a.fmt, "source": a.source, "confidence": a.confidence}

@@ -36,9 +36,25 @@ def test_sources_drive_confidence():
     assert unit == "لتر"
     assert ov["price"]["confidence"] == "High" and "ncsi.gov.om" in ov["price"]["source"]
     assert ov["var_cost"]["confidence"] == "Medium"
+    # الوضع الصارم (الافتراضي): ما لا مصدر له لا يُقدَّر، بل يُرفض ويوسم «غير متوفر»
+    assert "util_y1" not in ov and "fixed_opex" not in ov
+    assert any("غير متوفر" in w and "الاستغلال" in w for w in warns)
+    assert any("غير متوفر" in w and "مصدر غير موجود" in w for w in warns)
+    assert ov["price"]["unit"] == "USD/لتر"
+
+
+def test_legacy_mode_allows_labelled_estimates(monkeypatch):
+    import config
+    monkeypatch.setattr(config, "STRICT_SOURCING", False)
+    data = {"assumptions": {
+        "util_y1": {"base": 0.5, "source_ref": None, "rationale": "معيار القطاع"},
+        "fixed_opex": {"base": 50_000, "source_ref": 99},
+    }}
+    ov, warns, _ = validate_assumptions(data, FINDINGS, 1_000_000)
     assert ov["util_y1"]["confidence"] == "Low" and "تقدير تحليلي" in ov["util_y1"]["source"]
     assert ov["fixed_opex"]["confidence"] == "Low" and any("غير موجود" in w for w in warns)
-    assert ov["price"]["unit"] == "USD/لتر"
+    from agents.assumptions_agent import system_prompt
+    assert "يجوز التقدير التحليلي" in system_prompt()
 
 
 def test_rejects_nonsense():
